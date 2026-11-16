@@ -127,13 +127,33 @@ class RuleBasedRanker(RankerProvider):
         dep_bonus = 1.0 if finding.scanner == "trivy" else 0.0
         breakdown["dependency_bonus"] = dep_bonus
 
+        # Development-only dependencies and test/fixture code remain visible,
+        # but should not outrank equivalent production exposure.
+        dev_penalty = 1.5 if finding.is_dev_dependency else 0.0
+        breakdown["dev_dependency_penalty"] = dev_penalty
+        path_parts = {part.lower() for part in finding.file_path.split("/")}
+        test_penalty = 1.0 if path_parts.intersection(
+            {"test", "tests", "spec", "specs", "fixture", "fixtures", "examples"}
+        ) else 0.0
+        breakdown["test_path_penalty"] = test_penalty
+
+        attribution_bonus = 0.0
+        attribution_penalty = 0.0
+        if context is not None and context.attribution_confidence == "handler":
+            attribution_bonus = 0.5
+        elif context is not None and context.attribution_confidence == "file":
+            attribution_penalty = 0.25
+        breakdown["handler_attribution_bonus"] = attribution_bonus
+        breakdown["file_attribution_penalty"] = attribution_penalty
+
         # Independent agreement between scanners
         corroboration = 1.0 if finding.corroborated_by else 0.0
         breakdown["corroboration_bonus"] = corroboration
 
         raw_score = (
             sev + conf + cwe_w + exposure_bonus - auth_penalty
-            + dep_bonus + corroboration
+            + dep_bonus + corroboration + attribution_bonus
+            - dev_penalty - test_penalty - attribution_penalty
         )
 
         # Normalise against the maximum this finding could actually reach.
@@ -146,6 +166,8 @@ class RuleBasedRanker(RankerProvider):
             max_score += 2.0
         if finding.scanner == "trivy":
             max_score += 1.0
+        if context is not None and context.attribution_confidence == "handler":
+            max_score += 0.5
 
         score = min(max(raw_score / max_score, 0.0), 1.0)
 
@@ -184,6 +206,14 @@ def _build_context_factors(
         factors.append(f"Scanner reported {finding.severity} severity")
     if finding.confidence == "high":
         factors.append("Scanner confidence is high")
+    if finding.is_dev_dependency:
+        factors.append("Development-only dependency is deprioritized")
+    if breakdown.get("test_path_penalty", 0) > 0:
+        factors.append("Finding is in a test, fixture, or example path")
+    if breakdown.get("handler_attribution_bonus", 0) > 0:
+        factors.append("Finding is directly enclosed by the attributed route handler")
+    if breakdown.get("file_attribution_penalty", 0) > 0:
+        factors.append("Route attribution is import/file-level rather than handler-level")
     if finding.cwe_id in _HIGH_IMPACT_CWES:
         factors.append(f"{finding.cwe_id} is a high-impact web vulnerability class")
 

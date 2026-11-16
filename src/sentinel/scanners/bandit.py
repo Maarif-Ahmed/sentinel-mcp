@@ -140,6 +140,15 @@ class BanditAdapter(ScannerAdapter):
         return self._bandit_exe() is not None
 
     def run(self, repo_path: Path) -> list[RawFinding]:
+        return self._run(repo_path, [repo_path])
+
+    def run_paths(self, repo_path: Path, paths: list[Path]) -> list[RawFinding]:
+        targets = [p for p in paths if p.suffix.lower() == ".py" and p.is_file()]
+        if not targets:
+            return []
+        return self._run(repo_path, targets)
+
+    def _run(self, repo_path: Path, targets: list[Path]) -> list[RawFinding]:
         exe = self._bandit_exe()
         if exe is None:
             raise ScannerNotAvailableError(
@@ -153,8 +162,8 @@ class BanditAdapter(ScannerAdapter):
 
         cmd = [
             exe,
-            "-r",
-            str(repo_path),
+            *( ["-r"] if any(p.is_dir() for p in targets) else [] ),
+            *(str(p) for p in targets),
             "-f", "json",
             "--exit-zero",   # exit 0 even when findings exist; errors are non-zero
             "-q",            # suppress progress output

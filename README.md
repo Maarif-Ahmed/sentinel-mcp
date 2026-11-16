@@ -34,6 +34,18 @@ sentinel ping     # must return {"status": "ok"} before proceeding
 pytest tests/ -v
 ```
 
+For JavaScript/TypeScript SAST, install Semgrep as an isolated tool so its
+Python dependencies do not conflict with MCP 2.x:
+
+```powershell
+uv tool install semgrep
+semgrep --version
+```
+
+Sentinel uses its bundled, offline rule file and disables Semgrep metrics and
+version checks. `SENTINEL_SEMGREP_BIN` can point to a specific executable and
+`SENTINEL_SEMGREP_RULES` can select an alternative local rules file.
+
 ### Register with Claude Code
 
 ```bash
@@ -47,7 +59,7 @@ Then restart Claude Code. Sentinel's tools load automatically when you ask Claud
 | Tool | Status | Description |
 |------|--------|-------------|
 | `sentinel.ping` | ✅ Ready | Environment health check |
-| `sentinel.scan_repository` | ✅ Ready | Scan with Bandit + Trivy; returns findings with context annotations and risk scores |
+| `sentinel.scan_repository` | ✅ Ready | Scan with Bandit, Trivy, and optional Semgrep; returns context and risk scores |
 | `sentinel.explain_finding` | ✅ Ready | LLM-generated explanation for a finding |
 | `sentinel.propose_fix` | ✅ Ready | Unified diff patch proposal (display only — never auto-applied) |
 | `sentinel.verify_proposal` | ✅ Ready | Syntax check + rescan after developer manually applies a patch |
@@ -59,12 +71,18 @@ Then restart Claude Code. Sentinel's tools load automatically when you ask Claud
 
 ## Architecture
 
+For a beginner-friendly walkthrough with flowcharts, see
+[Sentinel MCP: Simple System Flow](docs/SYSTEM-FLOW-SIMPLE.md).
+
+For concise preparation for a technical review or project defense, see
+[Five Fundamental Supervisor Questions](docs/SUPERVISOR-FUNDAMENTAL-QUESTIONS.md).
+
 ```
 sentinel-mcp/
 ├── src/sentinel/
 │   ├── server.py           # MCP server, tool registration
 │   ├── orchestrator.py     # Pipeline: scan → normalize → enrich → rank → explain
-│   ├── scanners/           # Bandit + Trivy subprocess adapters
+│   ├── scanners/           # Bandit + Trivy + optional Semgrep adapters
 │   ├── normalizer.py       # RawFinding → SecurityFinding, deduplication
 │   ├── context/            # route + middleware extraction
 │   │   ├── extractor.py        #   Express.js via tree-sitter (regex fallback)
@@ -91,7 +109,10 @@ sentinel-mcp/
 ```
 
 **LLM:** Qwen2.5-Coder 3B Q4_K_M via Ollama (~2 GB VRAM). All inference runs locally.  
-**Scanners:** Bandit (Python SAST) + Trivy (dependency CVEs + secrets).  
+**Scanners:** Bandit (Python SAST) + Trivy (dependency CVEs + secrets), with
+optional Semgrep for focused JavaScript/TypeScript SAST. Install Semgrep in an
+isolated environment (for example, `pipx install semgrep`) and place it on PATH;
+its Python dependencies conflict with MCP 2.x if installed into Sentinel's venv.
 **Context:** structural analysis only — route attribution and middleware names, no taint tracking. A finding is attributed to the handler whose body encloses it; where it is reached only through an import, the least-guarded reachable route is reported, since that is the actual exposure.
 
 ## Fine-tuning
@@ -107,6 +128,11 @@ Adapters are **not** in this repository — `adapter_model.safetensors` is 120 M
 | base | **1.000** | **1.5** |
 | v2 | 0.850 | 5.7 |
 | v3 | 0.950 | 7.9 |
+
+Both folders contain PEFT LoRA adapters, not standalone Ollama models. They
+require the original Qwen2.5-Coder-3B-Instruct weights plus a PEFT runtime.
+Production routing intentionally remains on the quantized base model because
+the adapters use more runtime machinery and produced less usable patches.
 
 The cause is distributional. Only 20.5% of the training pairs are minimal fixes (one hunk, ≤2 added lines); the median target diff adds 5 lines and the mean 8.1, because CVEfixes contains real commits with refactors and tests alongside the fix. The model learned that shape and hallucinates surrounding code when asked for a one-line patch.
 
@@ -130,6 +156,10 @@ Known limitations, stated rather than worked around:
 - Scanner output parsed as JSON; never `eval()`d
 - Trivy secrets stored as type + location only — no raw secret values
 - Patches are proposals only; `requires_developer_action` is always `True`
+- Proposals are applied only to an isolated temporary copy for preflight syntax
+  and targeted rescan checks; the target repository is never modified
+- All LLM tasks use Qwen2.5-Coder 3B to avoid model swapping on 6 GB VRAM;
+  confidence is based on deterministic validation, not model self-rating
 
 ## Team
 

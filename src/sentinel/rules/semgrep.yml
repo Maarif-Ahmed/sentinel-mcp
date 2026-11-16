@@ -1,0 +1,152 @@
+rules:
+  - id: sentinel.express.command-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Express request data reaches a child-process shell command.
+    metadata:
+      category: security
+      cwe: [CWE-78]
+      confidence: high
+      technology: [express, nodejs]
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$KEY
+          - pattern: $REQ.query[...]
+          - pattern: $REQ.params.$KEY
+          - pattern: $REQ.params[...]
+          - pattern: $REQ.body.$KEY
+          - pattern: $REQ.body[...]
+          - pattern: $REQ.headers.$KEY
+          - pattern: $REQ.headers[...]
+          - pattern: $REQ.cookies.$KEY
+          - pattern: $REQ.cookies[...]
+    pattern-sinks:
+      - patterns:
+          - pattern: child_process.exec($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: child_process.execSync($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: require("child_process").exec($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: require("child_process").execSync($SINK, ...)
+          - focus-metavariable: $SINK
+
+  - id: sentinel.js.dynamic-code-execution
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Dynamic code evaluation can permit code injection.
+    metadata:
+      category: security
+      cwe: [CWE-94]
+      confidence: high
+      technology: [javascript]
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: sentinel.express.path-traversal-sendfile
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Express request data reaches sendFile and may permit path traversal.
+    metadata:
+      category: security
+      cwe: [CWE-22]
+      confidence: high
+      technology: [express]
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$KEY
+          - pattern: $REQ.query[...]
+          - pattern: $REQ.params.$KEY
+          - pattern: $REQ.params[...]
+          - pattern: $REQ.body.$KEY
+          - pattern: $REQ.body[...]
+    pattern-sinks:
+      - patterns:
+          - pattern: $RES.sendFile($SINK, ...)
+          - focus-metavariable: $SINK
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: path.basename(...)
+          - pattern: $PATH.basename(...)
+
+  - id: sentinel.express.sql-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Express request data reaches a database query string.
+    metadata:
+      category: security
+      cwe: [CWE-89]
+      confidence: high
+      technology: [express, nodejs]
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$KEY
+          - pattern: $REQ.query[...]
+          - pattern: $REQ.params.$KEY
+          - pattern: $REQ.params[...]
+          - pattern: $REQ.body.$KEY
+          - pattern: $REQ.body[...]
+    pattern-sinks:
+      - patterns:
+          - pattern: $DB.query($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $DB.execute($SINK, ...)
+          - focus-metavariable: $SINK
+      - patterns:
+          - pattern: $DB.raw($SINK, ...)
+          - focus-metavariable: $SINK
+
+  - id: sentinel.express.open-redirect
+    mode: taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Express request data reaches a redirect target.
+    metadata:
+      category: security
+      cwe: [CWE-601]
+      confidence: high
+      technology: [express]
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.query.$KEY
+          - pattern: $REQ.query[...]
+          - pattern: $REQ.params.$KEY
+          - pattern: $REQ.params[...]
+          - pattern: $REQ.body.$KEY
+          - pattern: $REQ.body[...]
+    pattern-sinks:
+      - patterns:
+          - pattern: $RES.redirect($SINK)
+          - focus-metavariable: $SINK
+
+  - id: sentinel.jwt.decode-without-verification
+    languages: [javascript, typescript]
+    severity: INFO
+    message: jwt.decode does not verify the token signature; do not use its result for trust decisions.
+    metadata:
+      category: security
+      cwe: [CWE-347]
+      confidence: medium
+      technology: [jsonwebtoken]
+    pattern: jwt.decode(...)
+
+  - id: sentinel.nodejs.weak-cryptographic-hash
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: MD5 or SHA-1 is unsuitable for security-sensitive hashing.
+    metadata:
+      category: security
+      cwe: [CWE-327]
+      confidence: medium
+      technology: [nodejs]
+    pattern-either:
+      - pattern: crypto.createHash("md5")
+      - pattern: crypto.createHash("sha1")

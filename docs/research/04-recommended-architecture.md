@@ -124,7 +124,7 @@ class AuditEvent(BaseModel):
 | Tool | Read/Write | Description |
 |---|---|---|
 | `sentinel.ping` | Read | Environment health check. Returns version, Python version, Ollama status. |
-| `sentinel.scan_repository` | Read | Run Bandit + Trivy; normalize; enrich with context; rank. Returns enriched findings with `ContextAnnotation` and `RiskAssessment`. |
+| `sentinel.scan_repository` | Read | Run Bandit + Trivy + optional Semgrep; normalize; enrich with context; rank. Returns enriched findings with `ContextAnnotation` and `RiskAssessment`. |
 | `sentinel.explain_finding` | Read | LLM explanation for one finding using snippet + context. Returns markdown. |
 | `sentinel.propose_fix` | Read | Unified diff for one finding. Returns `RemediationProposal`. Never applies. |
 | `sentinel.verify_proposal` | Read | Syntax check + rescan for a finding after manual patch application. Returns `VerificationResult`. |

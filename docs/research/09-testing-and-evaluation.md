@@ -163,14 +163,19 @@ A negative result (ML ≤ rule-based) is valid and reported honestly. It may ind
 
 | Phase | 3B Median (s) | 3B IQR | 7B Median (s) | 7B IQR |
 |---|---|---|---|---|
-| scan_repository | TBD | TBD | TBD | TBD |
-| explain_finding | TBD | TBD | TBD | TBD |
-| propose_fix (Phase 1) | TBD | TBD | TBD | TBD |
-| propose_fix (Phase 2a) | TBD | TBD | TBD | TBD |
-| propose_fix (Phase 2b) | TBD | TBD | TBD | TBD |
-| **Total cycle** | TBD | TBD | TBD | TBD |
-| Peak VRAM (MB) | TBD | TBD | TBD | TBD |
-| Peak RAM (MB) | TBD | TBD | TBD | TBD |
+| scan_repository | 16.08* | — | Not model-dependent | — |
+| explain_finding | 3.57 | 3.25–3.68 | 6.62 | 5.94–7.88 |
+| propose_fix (Phase 1) | Not measured | — | Not measured | — |
+| propose_fix (Phase 2a) | Not measured | — | Not measured | — |
+| propose_fix (Phase 2b) | Not measured | — | Not measured | — |
+| **Total cycle** | Not measured | — | Not measured | — |
+| Peak VRAM (MB) | 2,063 | — | 4,005 | — |
+| Peak RAM (MB) | Not reliably captured | — | Not reliably captured | — |
+
+\*The recorded repository scan used Trivy and produced 42 findings. LLM values
+come from the committed 10-trial RQ4 results. A post-optimization rerun on
+2026-11-17 could not proceed because the installed model manifest referenced a
+missing local model blob; no replacement measurements were fabricated.
 
 *Values to be filled from benchmark runs.*
 

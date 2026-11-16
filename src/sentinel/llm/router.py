@@ -1,20 +1,11 @@
 """
-ModelRouter — task-to-model dispatch for the multi-model framework.
+ModelRouter — task dispatch for the hardware-bounded local LLM.
 
-Assigns specialist small LLMs to each pipeline task based on documented
-benchmark strengths. All models run locally via Ollama; only one model is
-hot in VRAM at a time (RTX 4050, 6 GB).
-
-Model assignments:
-  classify_severity  → phi4-mini         (3.8B, ~4.5 GB) — best reasoning sub-4B
-  explain_finding    → llama3.2:3b       (3B,   ~3.5 GB) — natural prose + structured output
-  generate_patch     → qwen2.5-coder:3b  (3B,   ~3.5 GB) — 84.1% HumanEval, purpose-built
-  validate_diff      → qwen2.5-coder:1.5b(1.5B, ~2.0 GB) — fast structural check
-  fallback_patch     → qwen2.5-coder:7b  (7B,   ~8.7 GB) — partial offload, cascade only
-
-Confidence scoring (patch proposals only):
-  score = 0.6 × structural_score + 0.4 × self_rating
-  threshold = 0.7 — below this, the router cascades to the fallback model.
+The tested RTX 4050 has 6 GB VRAM. Loading several specialist models causes
+avoidable model swaps, and asking a model to rate its own patch adds latency
+without independent evidence. All generative tasks therefore use the same
+Qwen2.5-Coder 3B model. Patch confidence is derived only from deterministic
+checks; deeper validation happens in an isolated temporary copy.
 """
 
 from __future__ import annotations
@@ -22,7 +13,6 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from sentinel.llm.base import LLMProviderError
 from sentinel.llm.ollama import DEFAULT_BASE_URL, DEFAULT_TIMEOUT, OllamaProvider
 
 if TYPE_CHECKING:
@@ -44,13 +34,10 @@ CONFIDENCE_THRESHOLD = 0.7
 # Model assignments and per-task inference parameters
 # ---------------------------------------------------------------------------
 
-_TASK_MODELS: dict[str, str] = {
-    TASK_CLASSIFY: "phi4-mini",
-    TASK_EXPLAIN:  "llama3.2:3b",
-    TASK_PATCH:    "qwen2.5-coder:3b",
-    TASK_VALIDATE: "qwen2.5-coder:1.5b",
-    TASK_FALLBACK: "qwen2.5-coder:7b",
-}
+_LOCAL_MODEL = "qwen2.5-coder:3b"
+_TASK_MODELS: dict[str, str] = {task: _LOCAL_MODEL for task in (
+    TASK_CLASSIFY, TASK_EXPLAIN, TASK_PATCH, TASK_VALIDATE, TASK_FALLBACK,
+)}
 
 _TASK_PARAMS: dict[str, dict] = {
     TASK_CLASSIFY: {"temperature": 0.0, "max_tokens": 64},
@@ -59,19 +46,6 @@ _TASK_PARAMS: dict[str, dict] = {
     TASK_VALIDATE: {"temperature": 0.0, "max_tokens": 128},
     TASK_FALLBACK: {"temperature": 0.1, "max_tokens": 1024},
 }
-
-# ---------------------------------------------------------------------------
-# Self-rating prompt
-# ---------------------------------------------------------------------------
-
-_SYSTEM_RATE = """\
-You generated the following security patch. Rate its quality on a scale of 1 to 10.
-Consider:
-1. Does the patch directly fix the stated vulnerability?
-2. Is the unified diff syntax valid (correct headers and hunk)?
-3. Is the change minimal — no unnecessary modifications?
-Reply with ONLY a single integer from 1 to 10. No other text.
-"""
 
 # Diff validity patterns (mirrors remediation.py — no cross-import)
 _DIFF_HEADER_RE = re.compile(r"^--- .+\n\+\+\+ .+", re.MULTILINE)
@@ -113,15 +87,15 @@ class ModelRouter:
             raise ValueError(
                 f"Unknown task {task!r}. Valid tasks: {list(_TASK_MODELS)}"
             )
-        if model_id not in self._providers:
+        if task not in self._providers:
             params = _TASK_PARAMS.get(task, {})
-            self._providers[model_id] = OllamaProvider(
+            self._providers[task] = OllamaProvider(
                 model=model_id,
                 base_url=self._base_url,
                 timeout=self._timeout,
                 **params,
             )
-        return self._providers[model_id]
+        return self._providers[task]
 
     def model_for(self, task: str) -> str:
         """Return the model ID string for a task (no network call)."""
@@ -139,56 +113,30 @@ class ModelRouter:
         self,
         diff: str,
         finding: "SecurityFinding",
-        llm: OllamaProvider,
+        llm: OllamaProvider | None = None,
     ) -> float:
         """
         Compute a [0, 1] confidence score for a generated patch.
 
-        Formula: 0.6 × structural_score + 0.4 × self_rating
-
-        structural_score — four automated diff-validity checks.
-        self_rating      — the patch model rates its own output 1–10.
-
-        The weights are research parameters; they are intentionally surfaced
-        here rather than buried in the model output.
+        The provider argument remains optional for API compatibility but is
+        deliberately unused. Confidence must come from independent checks.
         """
-        structural = self._structural_score(diff, finding)
-        self_rating = self._self_rate(llm, diff, finding)
-        return round(0.6 * structural + 0.4 * self_rating, 4)
+        return round(self._structural_score(diff, finding), 4)
 
     def _structural_score(
         self, diff: str, finding: "SecurityFinding"
     ) -> float:
-        """Score 0–1 from four binary diff-validity checks."""
+        """Score 0–1 from five binary diff-validity checks."""
+        expected_old = f"--- a/{finding.file_path}"
+        expected_new = f"+++ b/{finding.file_path}"
         checks = [
             bool(_DIFF_HEADER_RE.search(diff)),        # valid --- / +++ header
             bool(_HUNK_LINE_RE.search(diff)),           # at least one @@ hunk
             self._hunk_lines_valid(diff),               # no raw numbered context in hunk
             self._patch_covers_finding(diff, finding),  # hunk within 5 lines of finding
+            expected_old in diff and expected_new in diff,  # exact target file
         ]
         return sum(checks) / len(checks)
-
-    def _self_rate(
-        self,
-        llm: OllamaProvider,
-        diff: str,
-        finding: "SecurityFinding",
-    ) -> float:
-        """Ask the patch model to rate its own output. Returns 0–1 (0.5 on failure)."""
-        user_prompt = (
-            f"Finding: {finding.rule_id} ({finding.cwe_id or 'no CWE'}) "
-            f"at {finding.file_path}:{finding.line_start}\n"
-            f"Message: {finding.message}\n\n"
-            f"Generated patch:\n{diff}"
-        )
-        try:
-            raw = llm.complete(_SYSTEM_RATE, user_prompt).strip()
-            m = re.search(r"\b([1-9]|10)\b", raw)
-            if m:
-                return float(m.group(1)) / 10.0
-        except LLMProviderError:
-            pass
-        return 0.5  # neutral fallback
 
     # ------------------------------------------------------------------
     # Static diff-validity helpers

@@ -158,6 +158,7 @@ class RemediationProposal(BaseModel):
     rationale: str  # why this patch addresses the finding
     generated_by: str  # Ollama model ID, e.g. "qwen2.5-coder:3b"
     confidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    validation: dict = Field(default_factory=dict)
     requires_developer_action: bool = True
 
     def model_post_init(self, __context: object) -> None:

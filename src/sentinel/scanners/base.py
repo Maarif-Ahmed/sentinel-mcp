@@ -42,6 +42,10 @@ class ScannerAdapter(ABC):
             ScannerExecutionError: if the scanner process fails unexpectedly
         """
 
+    def run_paths(self, repo_path: Path, paths: list[Path]) -> list[RawFinding]:
+        """Scan selected paths when supported; default to a safe full scan."""
+        return self.run(repo_path)
+
 
 class ScannerNotAvailableError(RuntimeError):
     """Raised when a scanner is not installed or not callable."""

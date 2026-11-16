@@ -20,14 +20,133 @@ untouched vulnerability as fixed.
 from __future__ import annotations
 
 import ast
+import re
 import shutil
 import subprocess
+import tempfile
 from enum import Enum
 from pathlib import Path
 
 from sentinel.normalizer import FindingNormalizer
 from sentinel.scanners.bandit import BanditAdapter
 from sentinel.schemas import SecurityFinding, VerificationResult
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _apply_single_file_diff(original: str, diff: str, expected_path: str) -> str:
+    """Apply one unified diff in memory, rejecting cross-file or stale hunks."""
+    lines = diff.splitlines(keepends=True)
+    if len(lines) < 3:
+        raise ValueError("diff is incomplete")
+    if lines[0].rstrip("\r\n") != f"--- a/{expected_path}":
+        raise ValueError("diff source path does not match the finding")
+    if lines[1].rstrip("\r\n") != f"+++ b/{expected_path}":
+        raise ValueError("diff destination path does not match the finding")
+
+    source = original.splitlines(keepends=True)
+    out: list[str] = []
+    source_index = 0
+    i = 2
+    while i < len(lines):
+        header = lines[i].rstrip("\r\n")
+        match = _HUNK_RE.match(header)
+        if not match:
+            raise ValueError(f"invalid hunk header: {header!r}")
+        old_start = int(match.group(1)) - 1
+        if old_start < source_index or old_start > len(source):
+            raise ValueError("hunks are overlapping or outside the file")
+        out.extend(source[source_index:old_start])
+        source_index = old_start
+        i += 1
+
+        while i < len(lines) and not lines[i].startswith("@@"):
+            line = lines[i]
+            if line.startswith("\\"):
+                i += 1
+                continue
+            if not line:
+                raise ValueError("empty unprefixed hunk line")
+            prefix, content = line[0], line[1:]
+            if prefix == " ":
+                if (
+                    source_index >= len(source)
+                    or source[source_index].rstrip("\r\n") != content.rstrip("\r\n")
+                ):
+                    raise ValueError("context does not match the current file")
+                out.append(source[source_index])
+                source_index += 1
+            elif prefix == "-":
+                if (
+                    source_index >= len(source)
+                    or source[source_index].rstrip("\r\n") != content.rstrip("\r\n")
+                ):
+                    raise ValueError("removed line does not match the current file")
+                source_index += 1
+            elif prefix == "+":
+                newline = "\n" if line.endswith("\n") else ""
+                out.append(content.rstrip("\r\n") + newline)
+            else:
+                raise ValueError(f"invalid hunk line prefix: {prefix!r}")
+            i += 1
+    out.extend(source[source_index:])
+    return "".join(out)
+
+
+class ProposalValidator:
+    """Preflight a proposal in an isolated temporary tree.
+
+    Only the affected file is copied. The target repository is never changed.
+    """
+
+    def __init__(self, repo_root: Path) -> None:
+        self._repo_root = repo_root.resolve()
+
+    def validate(self, diff: str, finding: SecurityFinding) -> dict:
+        result = {
+            "diff_valid": False,
+            "applies_cleanly": False,
+            "syntax_valid": False,
+            "finding_undetected": None,
+            "target_repository_modified": False,
+            "detail": "",
+        }
+        if not diff or diff.startswith("#"):
+            result["detail"] = "No executable patch was produced."
+            return result
+
+        source_path = (self._repo_root / finding.file_path).resolve()
+        try:
+            source_path.relative_to(self._repo_root)
+            original = source_path.read_text(encoding="utf-8", errors="replace")
+            patched = _apply_single_file_diff(original, diff, finding.file_path)
+            result["diff_valid"] = True
+            result["applies_cleanly"] = True
+        except Exception as exc:
+            result["detail"] = f"Patch preflight failed: {exc}"
+            return result
+
+        with tempfile.TemporaryDirectory(prefix="sentinel-proposal-") as tmp:
+            temp_root = Path(tmp)
+            temp_file = temp_root / finding.file_path
+            temp_file.parent.mkdir(parents=True, exist_ok=True)
+            temp_file.write_text(patched, encoding="utf-8")
+            syntax_ok, syntax_message = SyntaxChecker().check(temp_file)
+            result["syntax_valid"] = syntax_ok
+            if not syntax_ok:
+                result["detail"] = syntax_message
+                return result
+
+            if finding.scanner == "bandit":
+                outcome, detail = RescanEngine(temp_root).rescan(finding)
+                result["finding_undetected"] = outcome is RescanOutcome.CLEAR
+                result["detail"] = detail
+            else:
+                result["detail"] = (
+                    "Patch applies and syntax is valid; targeted preflight rescan "
+                    f"is not implemented for {finding.scanner}."
+                )
+        return result
 
 
 class RescanOutcome(str, Enum):

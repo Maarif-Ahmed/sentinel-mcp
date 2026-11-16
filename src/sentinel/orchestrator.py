@@ -17,6 +17,7 @@ from sentinel.normalizer import FindingNormalizer
 from sentinel.ranker import RankerProvider, RuleBasedRanker
 from sentinel.scanners.bandit import BanditAdapter
 from sentinel.scanners.base import ScannerAdapter, ScannerNotAvailableError
+from sentinel.scanners.semgrep import SemgrepAdapter
 from sentinel.scanners.trivy import TrivyAdapter
 from sentinel.schemas import (
     AuditEvent,
@@ -58,6 +59,7 @@ class ScanOrchestrator:
         self._scanners: list[ScannerAdapter] = scanners or [
             BanditAdapter(),
             TrivyAdapter(),
+            SemgrepAdapter(),
         ]
         self._ranker: RankerProvider = ranker or RuleBasedRanker()
 
@@ -139,9 +141,98 @@ class ScanOrchestrator:
         enriched.sort(key=lambda e: (-e.risk.score, e.finding.canonical_id))
         return enriched, errors
 
+    def scan_incremental(
+        self,
+        repo_path: Path,
+        changed_paths: list[Path],
+        previous: list[EnrichedFinding],
+    ) -> tuple[list[EnrichedFinding], list[dict]]:
+        """Rescan changed files and merge them with the preceding full result.
+
+        Dependency manifests invalidate all Trivy dependency findings; ordinary
+        source edits trigger Bandit for Python and Trivy secret scanning only
+        for the changed files. Context is rebuilt because it is inexpensive
+        compared with launching repository-wide scanners and preserves correct
+        import attribution.
+        """
+        repo_path = repo_path.resolve()
+        paths = [p.resolve() for p in changed_paths if p.exists()]
+        manifests = {
+            "package.json", "package-lock.json", "npm-shrinkwrap.json",
+            "requirements.txt", "poetry.lock", "Pipfile.lock", "uv.lock",
+        }
+        manifest_changed = any(p.name in manifests for p in changed_paths)
+        raw = []
+        diagnostics: list[dict] = []
+        successful_scanners: set[str] = set()
+
+        for scanner in self._scanners:
+            targets: list[Path]
+            if scanner.name == "bandit":
+                targets = [p for p in paths if p.suffix.lower() == ".py"]
+            elif scanner.name == "trivy":
+                targets = paths
+            else:
+                targets = paths
+            if not targets:
+                continue
+            if not scanner.is_available():
+                diagnostics.append({"scanner": scanner.name, "status": "unavailable"})
+                continue
+            try:
+                raw.extend(scanner.run_paths(repo_path, targets))
+                successful_scanners.add(scanner.name)
+            except Exception as exc:
+                diagnostics.append({
+                    "scanner": scanner.name,
+                    "status": "failed",
+                    "detail": f"{type(exc).__name__}: {exc}",
+                })
+
+        changed_rel: set[str] = set()
+        for path in changed_paths:
+            try:
+                changed_rel.add(path.resolve().relative_to(repo_path).as_posix())
+            except ValueError:
+                continue
+
+        retained: list[SecurityFinding] = []
+        for item in previous:
+            finding = item.finding
+            if (
+                finding.file_path in changed_rel
+                and finding.scanner in successful_scanners
+            ):
+                continue
+            if (
+                manifest_changed
+                and finding.scanner == "trivy"
+                and "trivy" in successful_scanners
+            ):
+                continue
+            retained.append(finding)
+
+        fresh = FindingNormalizer(repo_path).normalize(raw)
+        combined = retained + fresh
+        ctx_graph = ContextGraphBuilder(repo_path).build()
+        enriched: list[EnrichedFinding] = []
+        for finding in combined:
+            context = ctx_graph.annotate_finding(finding)
+            enriched.append(
+                EnrichedFinding(finding, context, self._ranker.rank(finding, context))
+            )
+        enriched.sort(key=lambda e: (-e.risk.score, e.finding.canonical_id))
+        return enriched, diagnostics
+
     def _select_scanners(
         self, requested: list[str] | None
     ) -> list[ScannerAdapter]:
         if requested is None:
             return self._scanners
+        valid = {scanner.name for scanner in self._scanners}
+        unknown = sorted(set(requested) - valid)
+        if unknown:
+            raise ValueError(
+                f"Unknown scanners: {unknown}. Valid scanners: {sorted(valid)}"
+            )
         return [s for s in self._scanners if s.name in requested]

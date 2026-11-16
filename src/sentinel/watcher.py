@@ -2,9 +2,9 @@
 RepositoryWatcher — continuous file-change monitoring with automatic rescan.
 
 Architecture:
-  - watchdog Observer watches .py and .js files for modifications/creations.
-  - On change, a debounced rescan runs Bandit + Trivy on the full repository
-    (full rescan is safer than per-file; avoids missing inter-file findings).
+  - watchdog Observer watches application source and dependency manifests.
+  - On change, a debounced incremental scan analyzes changed paths and merges
+    results with the preceding full scan.
   - New findings (not seen in the last scan) are auto-explained via Ollama
     when auto_explain=True.
   - Results are stored in-memory; get_status() polls for pending items.
@@ -60,6 +60,7 @@ class _WatcherState:
     pending_explain_count: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
     error: str | None = None
+    last_results: list = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +71,10 @@ _watchers: dict[str, _WatcherState] = {}   # repo_path_str → state
 _watchers_lock = threading.Lock()
 
 _WATCHED_EXTENSIONS = {".py", ".js", ".ts", ".jsx", ".tsx"}
+_WATCHED_NAMES = {
+    "package.json", "package-lock.json", "npm-shrinkwrap.json",
+    "requirements.txt", "poetry.lock", "Pipfile.lock", "uv.lock",
+}
 _DEBOUNCE_SECONDS = 3.0   # coalesce rapid saves into a single rescan
 
 
@@ -187,6 +192,7 @@ def _make_change_handler(state: _WatcherState, orchestrator: Any, llm: Any) -> A
             super().__init__()
             self._timer: threading.Timer | None = None
             self._timer_lock = threading.Lock()
+            self._pending_paths: set[Path] = set()
 
         def on_modified(self, event: Any) -> None:
             self._handle(event)
@@ -197,18 +203,29 @@ def _make_change_handler(state: _WatcherState, orchestrator: Any, llm: Any) -> A
         def _handle(self, event: Any) -> None:
             if event.is_directory:
                 return
-            if Path(event.src_path).suffix not in _WATCHED_EXTENSIONS:
+            event_path = Path(event.src_path)
+            if (
+                event_path.suffix not in _WATCHED_EXTENSIONS
+                and event_path.name not in _WATCHED_NAMES
+            ):
                 return
             with self._timer_lock:
+                self._pending_paths.add(event_path)
                 if self._timer is not None:
                     self._timer.cancel()
                 self._timer = threading.Timer(
                     _DEBOUNCE_SECONDS,
-                    _do_rescan,
-                    args=(state, orchestrator, llm),
+                    self._flush,
                 )
                 self._timer.daemon = True
                 self._timer.start()
+
+        def _flush(self) -> None:
+            with self._timer_lock:
+                paths = list(self._pending_paths)
+                self._pending_paths.clear()
+                self._timer = None
+            _do_rescan(state, orchestrator, llm, paths)
 
     return _ChangeHandler()
 
@@ -217,10 +234,20 @@ def _make_change_handler(state: _WatcherState, orchestrator: Any, llm: Any) -> A
 # Internal: rescan logic
 # ---------------------------------------------------------------------------
 
-def _do_rescan(state: _WatcherState, orchestrator: Any, llm: Any) -> None:
+def _do_rescan(
+    state: _WatcherState,
+    orchestrator: Any,
+    llm: Any,
+    changed_paths: list[Path] | None = None,
+) -> None:
     """Run a full scan and diff against the last known set of findings."""
     try:
-        enriched = orchestrator.scan(state.repo_path)
+        if changed_paths and hasattr(orchestrator, "scan_incremental"):
+            enriched, _diagnostics = orchestrator.scan_incremental(
+                state.repo_path, changed_paths, state.last_results
+            )
+        else:
+            enriched = orchestrator.scan(state.repo_path)
     except Exception as exc:
         with state.lock:
             state.error = f"Rescan failed: {exc}"
@@ -244,6 +271,7 @@ def _do_rescan(state: _WatcherState, orchestrator: Any, llm: Any) -> None:
             del state.known_findings[cid]
 
         state.scan_count += 1
+        state.last_results = enriched
         state.last_scan_at = now
         state.error = None
 

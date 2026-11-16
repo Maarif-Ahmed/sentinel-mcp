@@ -91,6 +91,16 @@ class TrivyAdapter(ScannerAdapter):
         return shutil.which("trivy") is not None
 
     def run(self, repo_path: Path) -> list[RawFinding]:
+        return self._run_target(repo_path, repo_path)
+
+    def run_paths(self, repo_path: Path, paths: list[Path]) -> list[RawFinding]:
+        findings: list[RawFinding] = []
+        for target in paths:
+            if target.is_file():
+                findings.extend(self._run_target(repo_path, target))
+        return findings
+
+    def _run_target(self, repo_path: Path, target: Path) -> list[RawFinding]:
         if not self.is_available():
             raise ScannerNotAvailableError(
                 "trivy is not installed or not on PATH. "
@@ -100,7 +110,7 @@ class TrivyAdapter(ScannerAdapter):
         cmd = [
             "trivy",
             "fs",
-            str(repo_path),
+            str(target),
             "--format", "json",
             "--exit-code", "0",    # always exit 0; we parse JSON for findings
             "--quiet",

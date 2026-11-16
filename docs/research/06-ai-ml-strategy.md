@@ -21,6 +21,13 @@ The 3B model was chosen as the primary model because it:
 - Produces acceptable code completions for single-line changes.
 - Apache 2.0 licence — no redistribution concerns.
 
+All generative tasks now share this one model. Earlier task-specific routing
+loaded several 1.5B–7B models and used a 7B automatic fallback. That design was
+removed because model swapping increased latency and a model's self-rating was
+not independent validation. Confidence now comes from deterministic diff,
+target-file, clean-application, syntax, and targeted-rescan checks in an
+isolated temporary copy.
+
 The 7B model is used in the RQ4 benchmark only.
 
 ### 1.2 Why Qwen2.5-Coder Specifically

@@ -18,6 +18,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from mcp.server.mcpserver import MCPServer
 
@@ -38,8 +39,8 @@ mcp = MCPServer(
 # ---------------------------------------------------------------------------
 
 _scan_results: dict[str, list] = {}          # repo_path → list[EnrichedFinding]
-_proposals: dict[str, Any] = {}             # proposal_id → RemediationProposal
-_findings_by_id: dict[str, Any] = {}        # finding.id → EnrichedFinding
+_proposals: dict[str, tuple[str, Any]] = {}  # proposal_id → (repo, proposal)
+_findings_by_id: dict[str, tuple[str, Any]] = {}  # finding.id → (repo, finding)
 
 # Active file watchers (repo_path_str → watcher_id)
 _active_watchers: dict[str, str] = {}
@@ -136,13 +137,14 @@ def scan_repository(
     """
     Scan a web application repository for security vulnerabilities.
 
-    Runs Bandit (Python SAST) and/or Trivy (dependency + secrets), normalizes
-    and deduplicates findings, extracts Express.js route context, and ranks
-    by risk score.
+    Runs Bandit (Python SAST), Trivy (dependency + secrets), and optional
+    Semgrep (JavaScript/TypeScript SAST), normalizes and deduplicates findings,
+    extracts web-route context, and ranks by risk score.
 
     Args:
         repo_path: Absolute path to the repository root on the local machine.
-        scanners: Optional list to run a subset. Valid values: ["bandit", "trivy"].
+        scanners: Optional list to run a subset. Valid values:
+                  ["bandit", "trivy", "semgrep"].
                   Defaults to all available scanners.
 
     Returns:
@@ -151,7 +153,8 @@ def scan_repository(
         scan_id: Key to retrieve these results later.
     """
     resolved = _validate_repo_path(repo_path)
-    scan_id = str(resolved)
+    repo_key = str(resolved)
+    scan_id = str(uuid4())
 
     try:
         orchestrator = _get_orchestrator()
@@ -160,20 +163,26 @@ def scan_repository(
         # Cache for later tool calls. Evict the previous scan's findings for
         # this repo first — stale ids otherwise stay resolvable by propose_fix
         # and point at line numbers the file no longer has.
-        for stale in _scan_results.get(scan_id, []):
+        for stale in _scan_results.get(repo_key, []):
             _findings_by_id.pop(stale.finding.id, None)
-        _scan_results[scan_id] = enriched
+        _scan_results[repo_key] = enriched
         for ef in enriched:
-            _findings_by_id[ef.finding.id] = ef
+            _findings_by_id[ef.finding.id] = (repo_key, ef)
 
         results = [ef.to_dict() for ef in enriched]
 
         summary = _build_summary(enriched)
         failed = [e for e in scan_errors if e["status"] == "failed"]
+        if scanners is not None:
+            failed.extend(
+                error for error in scan_errors
+                if error["status"] == "unavailable"
+                and error["scanner"] in scanners
+            )
         _log("scan_repository", str(resolved), "scan",
              "partial" if failed else "success",
              finding_count=len(enriched), scanners_requested=scanners,
-             scanner_errors=scan_errors)
+             scanner_errors=scan_errors, scan_id=scan_id)
 
         return {
             "scan_id": scan_id,
@@ -210,12 +219,15 @@ def explain_finding(finding_id: str, repo_path: str) -> dict:
         explanation: Markdown-formatted explanation string.
     """
     resolved = _validate_repo_path(repo_path)
-    ef = _findings_by_id.get(finding_id)
-    if ef is None:
+    entry = _findings_by_id.get(finding_id)
+    if entry is None:
         raise ValueError(
             f"finding_id {finding_id!r} not found. "
             "Run scan_repository first to populate the findings cache."
         )
+    finding_repo, ef = entry
+    if finding_repo != str(resolved):
+        raise ValueError("finding_id belongs to a different repository")
 
     system_prompt, user_prompt = _build_explain_prompt(ef)
 
@@ -290,18 +302,21 @@ def propose_fix(finding_id: str, repo_path: str) -> dict:
                   requires_developer_action is always True.
     """
     resolved = _validate_repo_path(repo_path)
-    ef = _findings_by_id.get(finding_id)
-    if ef is None:
+    entry = _findings_by_id.get(finding_id)
+    if entry is None:
         raise ValueError(
             f"finding_id {finding_id!r} not found. "
             "Run scan_repository first."
         )
+    finding_repo, ef = entry
+    if finding_repo != str(resolved):
+        raise ValueError("finding_id belongs to a different repository")
 
     from sentinel.remediation import PatchGenerator
     generator = PatchGenerator(_get_llm(), resolved, router=_get_router())
     proposal = generator.generate(ef.finding, ef.context)
 
-    _proposals[proposal.id] = proposal
+    _proposals[proposal.id] = (str(resolved), proposal)
     _log("propose_fix", str(resolved), "propose", "success",
          finding_canonical_id=ef.finding.canonical_id)
 
@@ -333,19 +348,25 @@ def verify_proposal(proposal_id: str, repo_path: str) -> dict:
         VerificationResult with syntax_ok, rescan_clear, and overall verdict.
     """
     resolved = _validate_repo_path(repo_path)
-    proposal = _proposals.get(proposal_id)
-    if proposal is None:
+    proposal_entry = _proposals.get(proposal_id)
+    if proposal_entry is None:
         raise ValueError(
             f"proposal_id {proposal_id!r} not found. "
             "Run propose_fix first."
         )
+    proposal_repo, proposal = proposal_entry
+    if proposal_repo != str(resolved):
+        raise ValueError("proposal_id belongs to a different repository")
 
     # Retrieve the finding from our cache
-    ef = _findings_by_id.get(proposal.finding_id)
-    if ef is None:
+    finding_entry = _findings_by_id.get(proposal.finding_id)
+    if finding_entry is None:
         raise ValueError(
             f"Original finding for proposal {proposal_id!r} not found in cache."
         )
+    finding_repo, ef = finding_entry
+    if finding_repo != str(resolved):
+        raise ValueError("proposal finding belongs to a different repository")
 
     from sentinel.verification import VerificationPipeline
     pipeline = VerificationPipeline(resolved)
@@ -440,9 +461,10 @@ def watch_repository(
     """
     Start continuous security monitoring for a repository.
 
-    Watches .py and .js files for changes. On each save, Bandit + Trivy
-    rescan the repository. New findings are automatically explained by the
-    local Ollama LLM when auto_explain=True.
+    Watches application source and dependency manifests. On each save, the
+    relevant scanners analyze changed paths and merge their results with the
+    previous scan. New findings are automatically explained by the local
+    Ollama LLM when auto_explain=True.
 
     Call get_watch_status periodically to collect new findings.
     Call stop_watch to shut down the watcher.
@@ -482,7 +504,7 @@ def watch_repository(
         "repo_path": str(resolved),
         "auto_explain": auto_explain,
         "message": (
-            "Watcher started. Bandit + Trivy will rescan on every file save. "
+            "Watcher started. Changed files will be rescanned incrementally. "
             "Call get_watch_status to collect new findings."
         ),
     }
@@ -527,7 +549,7 @@ def get_watch_status(repo_path: str) -> dict:
                     context=ContextAnnotation(**item.get("context", {})),
                     risk=RiskAssessment(**item.get("risk", {})),
                 )
-                _findings_by_id[fid] = ef
+                _findings_by_id[fid] = (str(resolved), ef)
             except Exception:
                 pass  # Don't crash on schema mismatch
 

@@ -21,8 +21,9 @@ import re
 from pathlib import Path
 
 from sentinel.llm.base import LLMProvider, LLMProviderError
-from sentinel.llm.router import CONFIDENCE_THRESHOLD, TASK_FALLBACK, TASK_PATCH, ModelRouter
+from sentinel.llm.router import TASK_PATCH, ModelRouter
 from sentinel.schemas import ContextAnnotation, RemediationProposal, SecurityFinding
+from sentinel.verification import ProposalValidator
 
 # ---------------------------------------------------------------------------
 # System prompts
@@ -122,6 +123,7 @@ class PatchGenerator:
         # Fast path: known low-risk patterns better suppressed than patched
         nosec_diff = self._nosec_suppression(finding)
         if nosec_diff:
+            validation = ProposalValidator(self._repo_root).validate(nosec_diff, finding)
             return RemediationProposal(
                 finding_id=finding.id,
                 patch_diff=nosec_diff,
@@ -131,6 +133,21 @@ class PatchGenerator:
                 ),
                 generated_by="rule_based",
                 confidence_score=1.0,
+                validation=validation,
+            )
+
+        deterministic = self._deterministic_patch(finding)
+        if deterministic:
+            patch_diff, rationale = deterministic
+            validation = ProposalValidator(self._repo_root).validate(patch_diff, finding)
+            confidence = 1.0 if validation.get("finding_undetected") is True else 0.9
+            return RemediationProposal(
+                finding_id=finding.id,
+                patch_diff=patch_diff,
+                rationale=rationale,
+                generated_by="rule_based",
+                confidence_score=confidence,
+                validation=validation,
             )
 
         file_context = self._read_file_context(finding)
@@ -147,37 +164,32 @@ class PatchGenerator:
             finding, context_block, fix_description, patch_llm
         )
 
-        # Confidence scoring + cascade (router path only)
+        # Confidence is deterministic. Do not ask the model to grade itself or
+        # automatically load a larger fallback model on constrained hardware.
         confidence = 0.0
         if self._router and not patch_diff.startswith("#"):
             confidence = self._router.confidence_score(patch_diff, finding, patch_llm)
-            if confidence < CONFIDENCE_THRESHOLD:
-                fallback_llm = self._router.for_task(TASK_FALLBACK)
-                fb_desc = self._describe_fix(finding, context_block, fallback_llm)
-                fb_diff, fb_model = self._generate_diff(
-                    finding, context_block, fb_desc, fallback_llm
-                )
-                if not fb_diff.startswith("#"):
-                    # Score the fallback the same way as the primary. Comparing
-                    # a structural-only score against a blended one lets a
-                    # weaker patch win on scale difference alone.
-                    fb_conf = self._router.confidence_score(
-                        fb_diff, finding, fallback_llm
-                    )
-                    if fb_conf > confidence:
-                        patch_diff, generated_by, confidence = fb_diff, fb_model, fb_conf
 
         method = "reconstructed via difflib" if "+difflib" in generated_by else "generated"
         rationale = (
             f"Patch {method} by {generated_by} for {finding.rule_id} "
             f"({finding.cwe_id or 'no CWE'}) at {finding.file_path}:{finding.line_start}"
         )
+        validation = ProposalValidator(self._repo_root).validate(patch_diff, finding)
+        if validation.get("applies_cleanly") and validation.get("syntax_valid"):
+            confidence = max(confidence, 0.8)
+        if validation.get("finding_undetected") is True:
+            confidence = 1.0
+        elif validation.get("finding_undetected") is False:
+            confidence = min(confidence, 0.4)
+
         return RemediationProposal(
             finding_id=finding.id,
             patch_diff=patch_diff,
             rationale=rationale,
             generated_by=generated_by,
             confidence_score=round(confidence, 4),
+            validation=validation,
         )
 
     # ------------------------------------------------------------------
@@ -410,6 +422,43 @@ class PatchGenerator:
             )
         except Exception:
             return ""
+
+    def _deterministic_patch(self, finding: SecurityFinding) -> tuple[str, str] | None:
+        """Return a conservative rule-based edit for exact, well-known forms."""
+        try:
+            path = self._repo_root / finding.file_path
+            lines = path.read_text(
+                encoding="utf-8", errors="replace"
+            ).splitlines(keepends=True)
+            index = finding.line_start - 1
+            original = lines[index]
+            replacement = original
+            rationale = ""
+
+            if finding.rule_id == "B201" and re.search(r"\bdebug\s*=\s*True\b", original):
+                replacement = re.sub(r"\bdebug\s*=\s*True\b", "debug=False", original, count=1)
+                rationale = "Disable Flask debug mode in application execution."
+            elif (
+                finding.rule_id == "B506"
+                and "yaml.load(" in original
+                and "Loader=" not in original
+            ):
+                replacement = original.replace("yaml.load(", "yaml.safe_load(", 1)
+                rationale = "Use yaml.safe_load for untrusted YAML input."
+            else:
+                return None
+
+            patched = lines.copy()
+            patched[index] = replacement
+            diff = "".join(difflib.unified_diff(
+                lines, patched,
+                fromfile=f"a/{finding.file_path}",
+                tofile=f"b/{finding.file_path}",
+                n=3,
+            )).strip()
+            return (diff, rationale) if diff else None
+        except (OSError, IndexError):
+            return None
 
     def _read_file_context(self, finding: SecurityFinding) -> str:
         """Read ±CONTEXT_RADIUS lines around the finding, marking the vulnerable line(s)."""

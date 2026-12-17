@@ -29,14 +29,16 @@ if str(_SRC) not in sys.path:
 
 from sentinel.orchestrator import ScanOrchestrator
 from sentinel.scanners.bandit import BanditAdapter
+from sentinel.scanners.semgrep import SemgrepAdapter
 from sentinel.scanners.trivy import TrivyAdapter
 
 _DEFAULT_REPO = Path(r"C:\Development Work\juice-shop")
 _DEFAULT_OUT  = Path(__file__).parent / "results"
 
 _SCANNER_MAP = {
-    "bandit": BanditAdapter,
-    "trivy":  TrivyAdapter,
+    "bandit":  BanditAdapter,
+    "trivy":   TrivyAdapter,
+    "semgrep": SemgrepAdapter,
 }
 
 

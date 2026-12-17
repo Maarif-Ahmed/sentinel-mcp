@@ -26,6 +26,7 @@ _RESULTS = _ROOT / "results"
 
 # Targets merged when no --source is given.
 _DEFAULT_SOURCES = [
+    ("owasp-benchmark", _RESULTS / "owasp-benchmark" / "ground_truth.json"),
     ("flask-vulnerable", _RESULTS / "flask-vulnerable" / "ground_truth.json"),
     ("fastapi-vulnerable", _RESULTS / "fastapi-vulnerable" / "ground_truth.json"),
     ("juice-shop", _RESULTS / "ground_truth.json"),

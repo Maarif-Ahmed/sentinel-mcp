@@ -59,6 +59,27 @@ def load_ground_truth(path: Path) -> list[dict]:
 # ──────────────────────────────────────────────────────────────────
 
 
+def load_scan_indexes(paths: list[Path]) -> dict[str, dict]:
+    """Merge several scan outputs into one index.
+
+    The combined ground truth spans targets, so context has to come from each
+    target's own scan rather than a single file.
+    """
+    merged: dict[str, dict] = {}
+    for path in paths:
+        merged.update(load_scan_index(path))
+    return merged
+
+
+def discover_scans(results_root: Path) -> list[Path]:
+    """Every scan_results.json under benchmarks/results."""
+    found = sorted(results_root.glob("*/scan_results.json"))
+    root_level = results_root / "scan_results.json"
+    if root_level.exists():
+        found.append(root_level)
+    return found
+
+
 def load_scan_index(path: Path) -> dict[str, dict]:
     """Index the pipeline's own scan output by canonical_id.
 
@@ -117,6 +138,11 @@ def _gt_to_mock_objects(records: list[dict], scan_index: dict[str, dict] | None 
             route_path=route,
             http_methods=sc.get("http_methods", []),
             middleware_names=sc.get("middleware_names", []),
+            # The ranker weights a handler-level attribution above a
+            # file-level one; without this the mock silently loses that.
+            attribution_confidence=sc.get(
+                "attribution_confidence", "file" if route else "unknown"
+            ),
         )
         findings.append(f)
         contexts.append(c)
@@ -346,7 +372,7 @@ def spearman_rho(scores_a: np.ndarray, scores_b: np.ndarray) -> float:
 def report(
     gt_path: Path,
     save_dir: Path | None,
-    scan_path: Path | None = None,
+    scan_paths: list[Path] | None = None,
 ) -> None:
     records = load_ground_truth(gt_path)
     n = len(records)
@@ -354,7 +380,7 @@ def report(
     n_fp = n - n_tp
     base_rate = n_tp / n if n else float("nan")
 
-    scan_index = load_scan_index(scan_path or _DEFAULT_SCAN)
+    scan_index = load_scan_indexes(scan_paths or [_DEFAULT_SCAN])
     ids = [r["canonical_id"] for r in records]
 
     print(f"\n{'='*65}")
@@ -492,8 +518,10 @@ def main() -> None:
                    help="Path to ground_truth.json")
     p.add_argument("--save-model", metavar="DIR", default=None,
                    help="Directory to save fitted LR and RF models (joblib)")
-    p.add_argument("--scan", default=str(_DEFAULT_SCAN),
-                   help="Path to scan_results.json (supplies confidence + context)")
+    p.add_argument("--scan", nargs="+", default=None,
+                   help="scan_results.json file(s) supplying confidence + context. "
+                        "Defaults to every scan under benchmarks/results, which is "
+                        "what a combined ground truth needs.")
     args = p.parse_args()
 
     gt_path = Path(args.gt)
@@ -502,7 +530,12 @@ def main() -> None:
         sys.exit(1)
 
     save_dir = Path(args.save_model) if args.save_model else None
-    report(gt_path, save_dir, Path(args.scan))
+    scans = (
+        [Path(s) for s in args.scan]
+        if args.scan
+        else discover_scans(_DEFAULT_GT.parent)
+    )
+    report(gt_path, save_dir, scans)
 
 
 if __name__ == "__main__":

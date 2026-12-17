@@ -312,15 +312,118 @@ def propose_fix(finding_id: str, repo_path: str) -> dict:
     if finding_repo != str(resolved):
         raise ValueError("finding_id belongs to a different repository")
 
-    from sentinel.remediation import PatchGenerator
-    generator = PatchGenerator(_get_llm(), resolved, router=_get_router())
-    proposal = generator.generate(ef.finding, ef.context)
+    # An advisory names the fixed version outright, so there is nothing for a
+    # model to infer. Try the deterministic path before spending an LLM call.
+    from sentinel.dependency_fix import DependencyRemediator
+    proposal = DependencyRemediator(resolved).generate(ef.finding)
+
+    if proposal is None:
+        from sentinel.remediation import PatchGenerator
+        generator = PatchGenerator(_get_llm(), resolved, router=_get_router())
+        proposal = generator.generate(ef.finding, ef.context)
 
     _proposals[proposal.id] = (str(resolved), proposal)
     _log("propose_fix", str(resolved), "propose", "success",
-         finding_canonical_id=ef.finding.canonical_id)
+         finding_canonical_id=ef.finding.canonical_id,
+         generated_by=proposal.generated_by,
+         deterministic=proposal.is_deterministic)
 
     return proposal.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Automated remediation
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def apply_fix(
+    finding_id: str,
+    repo_path: str,
+    require_tests: bool = True,
+) -> dict:
+    """
+    Apply a deterministic security fix to the repository.
+
+    This is the only tool that writes to your files. It applies ONLY patches
+    whose content comes from an advisory database — a dependency version bump
+    where the advisory names the fixed version. Model-generated patches are
+    refused, because no automated check can currently distinguish a correct
+    one from a plausible-looking wrong one.
+
+    Before anything is written the patch is applied in a temporary tree and
+    syntax-checked. After it is written, your project's test suite runs; if it
+    fails, the file is restored from a backup.
+
+    Args:
+        finding_id: The UUID of the finding from a prior scan_repository call.
+        repo_path: Absolute path to the repository root.
+        require_tests: Revert unless the suite passes. Set False only for a
+                       repository with no tests, accepting that the change
+                       cannot be shown to preserve behaviour.
+
+    Returns:
+        outcome: applied | refused_* | rolled_back_* | rollback_failed
+        detail: what happened and why
+        repository_changed: whether anything was written and kept
+    """
+    resolved = _validate_repo_path(repo_path)
+    entry = _findings_by_id.get(finding_id)
+    if entry is None:
+        raise ValueError(
+            f"finding_id {finding_id!r} not found. Run scan_repository first."
+        )
+    finding_repo, ef = entry
+    if finding_repo != str(resolved):
+        raise ValueError("finding_id belongs to a different repository")
+
+    from sentinel.applier import ApplyOutcome, RemediationApplier
+    from sentinel.dependency_fix import DependencyRemediator
+    from sentinel.testrunner import TestRunner
+
+    proposal = DependencyRemediator(resolved).generate(ef.finding)
+    if proposal is None:
+        _log("apply_fix", str(resolved), "apply", "refused",
+             finding_canonical_id=ef.finding.canonical_id,
+             reason="no deterministic fix")
+        return {
+            "outcome": ApplyOutcome.REFUSED_REQUIRES_DEVELOPER.value,
+            "detail": (
+                "No deterministic fix exists for this finding. Use propose_fix "
+                "to generate a patch for review; it will not be applied here."
+            ),
+            "repository_changed": False,
+        }
+
+    applier = RemediationApplier(
+        resolved,
+        test_runner=TestRunner(allow_execution=require_tests),
+    )
+    result = applier.apply(proposal, ef.finding, require_tests=require_tests)
+
+    _log("apply_fix", str(resolved), "apply", result.outcome.value,
+         finding_canonical_id=ef.finding.canonical_id,
+         generated_by=proposal.generated_by,
+         repository_changed=result.repository_changed)
+
+    return {
+        "outcome": result.outcome.value,
+        "detail": result.detail,
+        "file_path": result.file_path,
+        "repository_changed": result.repository_changed,
+        "patch_diff": proposal.patch_diff,
+        "rationale": proposal.rationale,
+        "tests": (
+            {
+                "outcome": result.tests.outcome.value,
+                "summary": result.tests.summary,
+                "command": result.tests.command,
+            }
+            if result.tests
+            else None
+        ),
+        "backup_path": result.backup_path,
+    }
 
 
 # ---------------------------------------------------------------------------

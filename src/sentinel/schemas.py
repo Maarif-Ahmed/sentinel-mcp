@@ -66,6 +66,23 @@ class SecurityFinding(BaseModel):
     # than discarded when duplicates are merged.
     corroborated_by: list[str] = Field(default_factory=list)
 
+    # Dependency coordinates, present only for advisory-database findings.
+    # These make the fix deterministic — the advisory names the version that
+    # resolves the CVE, so no model has to infer it.
+    package_name: str | None = None
+    installed_version: str | None = None
+    fixed_version: str | None = None
+
+    @property
+    def is_deterministically_fixable(self) -> bool:
+        """True when the advisory itself names the remedy.
+
+        A dependency finding with a fixed version needs a version bump, not a
+        judgement call, which is what makes it safe to remediate without a
+        model in the loop.
+        """
+        return bool(self.package_name and self.fixed_version)
+
     @staticmethod
     def make_canonical_id(posix_path: str, line_start: int, cwe_or_rule: str) -> str:
         raw = f"{posix_path}:{line_start}:{cwe_or_rule}"
@@ -143,13 +160,30 @@ class RiskAssessment(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+# Patch sources whose content is determined, not inferred. An advisory names
+# the fixed version outright, so the edit has one correct answer and no model
+# is involved in producing it.
+#
+# Model-generated patches are excluded deliberately. Measured on five
+# vulnerability classes, the fine-tuned models introduced 5-8 identifiers per
+# patch that appear nowhere in the source file, and the structural checks
+# scored those outputs identically to correct ones — so there is no automated
+# gate that can currently tell them apart.
+#
+# 'rule_based' is also excluded: it produces `# nosec` suppressions, which
+# hide a finding rather than fix it, and must never be applied unattended.
+DETERMINISTIC_PATCH_SOURCES = frozenset({"advisory_database"})
+
+
 class RemediationProposal(BaseModel):
     """
-    AI-generated patch proposal. This is a display-only artifact.
+    A patch proposal.
 
-    The patch is NEVER applied automatically. The developer copies and applies
-    it manually. requires_developer_action is always True and cannot be
-    overridden via the MCP interface.
+    requires_developer_action is derived from provenance and cannot be set
+    through the API. It is False only for deterministic patches, which are
+    still gated on preflight and the project's own tests before anything is
+    written. Every other patch, model-generated ones included, stays a
+    proposal for a developer to read.
     """
 
     id: str = Field(default_factory=lambda: str(uuid4()))
@@ -162,8 +196,14 @@ class RemediationProposal(BaseModel):
     requires_developer_action: bool = True
 
     def model_post_init(self, __context: object) -> None:
-        # Enforce invariant — can never be set False via API
-        object.__setattr__(self, "requires_developer_action", True)
+        # Derived from provenance, never from the caller.
+        deterministic = self.generated_by in DETERMINISTIC_PATCH_SOURCES
+        object.__setattr__(self, "requires_developer_action", not deterministic)
+
+    @property
+    def is_deterministic(self) -> bool:
+        """True when the patch content came from an advisory, not a model."""
+        return self.generated_by in DETERMINISTIC_PATCH_SOURCES
 
 
 # ---------------------------------------------------------------------------

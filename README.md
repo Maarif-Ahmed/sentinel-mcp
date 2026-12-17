@@ -61,7 +61,8 @@ Then restart Claude Code. Sentinel's tools load automatically when you ask Claud
 | `sentinel.ping` | ✅ Ready | Environment health check |
 | `sentinel.scan_repository` | ✅ Ready | Scan with Bandit, Trivy, and optional Semgrep; returns context and risk scores |
 | `sentinel.explain_finding` | ✅ Ready | LLM-generated explanation for a finding |
-| `sentinel.propose_fix` | ✅ Ready | Unified diff patch proposal (display only — never auto-applied) |
+| `sentinel.propose_fix` | ✅ Ready | Unified diff patch proposal for review |
+| `sentinel.apply_fix` | ✅ Ready | Applies a deterministic fix, gated on tests, with rollback — the only tool that writes |
 | `sentinel.verify_proposal` | ✅ Ready | Syntax check + rescan after developer manually applies a patch |
 | `sentinel.get_audit_history` | ✅ Ready | SQLite audit log for a repository |
 | `sentinel.report` | ✅ Ready | Generate JSON + static HTML report |
@@ -89,6 +90,10 @@ sentinel-mcp/
 │   │   ├── python_extractor.py #   Flask decorators + FastAPI Depends() via ast
 │   │   └── graph.py            #   NetworkX import graph, route attribution
 │   ├── ranker.py           # Rule-based severity ranker
+│   ├── dependency_fix.py   # Advisory → version bump (no model involved)
+│   ├── import_fix.py       # AST-based import insertion for grounded patches
+│   ├── testrunner.py       # Behaviour gate: runs the target's own suite
+│   ├── applier.py          # The only writer: backup, apply, test, roll back
 │   ├── ml/                 # ML ranker (Logistic Regression / Random Forest)
 │   ├── llm/                # Ollama provider (Qwen2.5-Coder 3B)
 │   ├── remediation.py      # PatchGenerator → unified diff (no apply logic)
@@ -114,6 +119,62 @@ optional Semgrep for focused JavaScript/TypeScript SAST. Install Semgrep in an
 isolated environment (for example, `pipx install semgrep`) and place it on PATH;
 its Python dependencies conflict with MCP 2.x if installed into Sentinel's venv.
 **Context:** structural analysis only — route attribution and middleware names, no taint tracking. A finding is attributed to the handler whose body encloses it; where it is reached only through an import, the least-guarded reachable route is reported, since that is the actual exposure.
+
+## Automated Remediation
+
+Remediation is tiered by what can be proven, not by how confident a model
+sounds. Autonomy is derived from a patch's provenance and cannot be set by a
+caller — `requires_developer_action` is computed in `model_post_init`.
+
+**Tier A — applied automatically.** Dependency CVEs. The advisory names the
+version that resolves the finding, so the edit has one correct answer and no
+model is involved. On the Flask target this is **40 of 55 findings (73%)**.
+Trivy may name several fixed versions (`Fixed in: 2.0.6, 1.26.17`); the
+smallest valid upgrade is chosen, so urllib3 1.24.1 moves to 1.26.17 rather
+than across a major version.
+
+**Tier B — proposed for review.** Everything a model writes. These are never
+applied by `apply_fix`, and `# nosec` suppressions are excluded too, since
+they hide a finding rather than fix it.
+
+### The apply sequence
+
+1. refuse anything whose provenance is not deterministic
+2. preflight in a temporary tree — the repository is untouched
+3. back the file up
+4. write
+5. run the project's own test suite
+6. restore from the backup if it fails, or if anything raises
+
+A repository with **no** test suite reverts by default: absence of failure is
+not evidence of success. `require_tests=False` makes accepting that explicit,
+and the result then says so rather than implying the tests passed. If the
+rollback itself fails the outcome is `rollback_failed`, the backup is kept,
+and the detail names its path.
+
+### Grounded patch generation
+
+For single-line findings the model is never asked for a diff. It returns the
+replacement line; the original comes from the file and `difflib` builds the
+hunk, so the model cannot invent surrounding code.
+
+This path was previously dead — it asked the model to echo the original line
+back and discarded the answer unless both parsed, which a 3B model managed on
+0 of 5 cases. It now takes the original from the file and asks only for the
+replacement, which fires on **5 of 5**, producing single-line patches with
+1.0 invented identifiers against 7.9 for the fine-tuned model writing diffs
+directly.
+
+Where a replacement needs an import, `import_fix` adds it from the AST — it
+knows what the module already imports and where the import block ends. Only
+standard-library modules on an explicit allowlist are inserted; a missing
+third-party import is a dependency decision, not a formatting one.
+
+**Known limit.** Single-line grounding cannot perform edits that span lines.
+A parameterised SQL query still needs its `cursor.execute(query)` updated to
+pass the parameter, and that is a semantic change with no single answer
+derivable from the AST. Those patches are complete in the line they touch and
+incomplete in the call they leave behind, and are surfaced as proposals.
 
 ## Fine-tuning
 
@@ -155,7 +216,19 @@ Known limitations, stated rather than worked around:
 - `repo_path` must resolve under an allowed root before any file read. Roots come from `SENTINEL_ALLOWED_ROOTS` (os-pathsep separated) and default to the user's home directory; `resolve()` collapses symlinks and `..`, so confinement cannot be escaped by a crafted path
 - Scanner output parsed as JSON; never `eval()`d
 - Trivy secrets stored as type + location only — no raw secret values
-- Patches are proposals only; `requires_developer_action` is always `True`
+- Patch autonomy is derived from provenance, never from caller input. Only
+  advisory-derived patches may be applied without a developer; everything a
+  model writes stays a proposal
+- **`apply_fix` writes to your files.** It is the only tool that does. Every
+  write is preceded by a backup and followed by the test suite, and reverted
+  if that fails
+- **The test runner executes code from the target repository.** This is the
+  one place Sentinel does so — everything else parses or reads — and it is
+  the deliberate exception to the rule above, because a patch cannot be shown
+  to preserve behaviour without running the tests. It is opt-in
+  (`TestRunner(allow_execution=True)`), detection never executes anything,
+  and it should only be enabled for a repository whose tests the developer
+  would run themselves
 - Proposals are applied only to an isolated temporary copy for preflight syntax
   and targeted rescan checks; the target repository is never modified
 - All LLM tasks use Qwen2.5-Coder 3B to avoid model swapping on 6 GB VRAM;

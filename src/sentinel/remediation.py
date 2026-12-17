@@ -20,6 +20,7 @@ import difflib
 import re
 from pathlib import Path
 
+from sentinel.import_fix import complete_imports
 from sentinel.llm.base import LLMProvider, LLMProviderError
 from sentinel.llm.router import TASK_PATCH, ModelRouter
 from sentinel.schemas import ContextAnnotation, RemediationProposal, SecurityFinding
@@ -70,13 +71,22 @@ Fix: Replace the hardcoded string with an environment variable lookup.
 +    token = os.environ["APP_TOKEN"]
 """
 
+# The vulnerable line is already known — it is the file's content at
+# line_start. Asking the model to repeat it back only created a way to lose
+# an otherwise usable answer: a 3B model would return NEW without OLD, echo
+# the context block's line numbering, or answer in the describe-fix format,
+# and the pair would be discarded. Asking for the replacement alone removes
+# all three failure modes.
 _SYSTEM_LINES = """\
-You are fixing a single vulnerable line of code.
-Respond with EXACTLY two lines and nothing else:
-OLD: <the exact vulnerable line as it appears in the file, verbatim>
-NEW: <the replacement line that fixes the vulnerability>
+You are fixing one vulnerable line of code.
 
-Do not add explanations, comments, diffs, or any other text.
+Reply with the replacement for that line and NOTHING else:
+- one line of code
+- no line numbers, no markdown fences, no "NEW:" prefix
+- no explanation before or after
+- keep it at the same indentation level
+
+If the line cannot be fixed on its own, reply with exactly: CANNOT_PATCH
 """
 
 _SYSTEM_RETRY = """\
@@ -234,13 +244,19 @@ class PatchGenerator:
         """
         _llm = llm or self._llm
 
-        # Phase 2a — OLD/NEW lines + difflib reconstruction (single-line only)
+        # Phase 2a — replacement line + difflib reconstruction (single-line only).
+        # The model never writes diff structure here, so it cannot invent
+        # surrounding code; difflib builds the hunk from the real file.
         if finding.line_start == finding.line_end:
-            old_text, new_text = self._ask_old_new(finding, fix_description, context_block, _llm)
-            if old_text and new_text:
-                reconstructed = self._reconstruct_diff(finding, old_text, new_text)
-                if reconstructed:
-                    return reconstructed, f"{_llm.model_id}+difflib"
+            old_text = self._actual_line(finding)
+            if old_text is not None:
+                new_text = self._ask_replacement(
+                    finding, fix_description, context_block, old_text, _llm
+                )
+                if new_text and new_text.strip() != old_text.strip():
+                    reconstructed = self._reconstruct_diff(finding, old_text, new_text)
+                    if reconstructed:
+                        return reconstructed, f"{_llm.model_id}+difflib"
 
         # Phase 2b — ask the model to produce the full diff
         user_prompt = self._build_patch_prompt(finding, context_block, fix_description)
@@ -259,37 +275,67 @@ class PatchGenerator:
 
         return diff, _llm.model_id
 
-    def _ask_old_new(
+    def _actual_line(self, finding: SecurityFinding) -> str | None:
+        """The real vulnerable line, read from the file rather than the model."""
+        try:
+            full_path = self._repo_root / finding.file_path
+            lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return lines[finding.line_start - 1]
+        except (OSError, IndexError):
+            return None
+
+    def _ask_replacement(
         self,
         finding: SecurityFinding,
         fix_description: str,
         context_block: str,
+        old_line: str,
         llm: LLMProvider | None = None,
-    ) -> tuple[str, str]:
-        """Ask the model for the exact old line and its replacement. Returns ('', '') on failure."""
+    ) -> str:
+        """Ask for the replacement line only. Returns '' on failure."""
         _llm = llm or self._llm
         user_prompt = (
             f"Finding: {finding.rule_id}  CWE: {finding.cwe_id or 'unknown'}\n"
             f"Description: {finding.message}\n"
-            f"Fix: {fix_description}\n"
-            f"File: {finding.file_path}  Vulnerable line number: {finding.line_start}\n\n"
-            f"{context_block}"
+            f"Fix: {fix_description}\n\n"
+            f"{context_block}\n\n"
+            f"The vulnerable line is:\n{old_line.strip()}\n\n"
+            f"Reply with the replacement for that line only."
         )
         try:
-            raw = _llm.complete(_SYSTEM_LINES, user_prompt).strip()
-            return self._parse_old_new(raw)
+            raw = _llm.complete(_SYSTEM_LINES, user_prompt)
         except LLMProviderError:
-            return "", ""
+            return ""
+        return self._parse_replacement(raw)
 
-    def _parse_old_new(self, raw: str) -> tuple[str, str]:
-        """Parse 'OLD: ...' and 'NEW: ...' lines from the model's response."""
-        old = new = ""
-        for line in raw.splitlines():
-            if line.startswith("OLD:"):
-                old = line[4:].strip()
-            elif line.startswith("NEW:"):
-                new = line[4:].strip()
-        return old, new
+    @staticmethod
+    def _parse_replacement(raw: str) -> str:
+        """Pull a single line of code out of whatever the model returned.
+
+        Small models wrap the answer in fences, prefix it with 'NEW:', or echo
+        the numbered context block. Stripping those recovers answers that
+        would otherwise be discarded.
+        """
+        text = re.sub(r"```[a-zA-Z]*\n?", "", raw or "").strip()
+        if not text:
+            return ""
+        if text.strip() == "CANNOT_PATCH":
+            return ""
+
+        for line in text.splitlines():
+            candidate = line.strip()
+            if not candidate:
+                continue
+            # Drop a leading label from either prompt format.
+            candidate = re.sub(r"^(NEW|OLD|Line\s*\d+)\s*:\s*", "", candidate)
+            # Drop an echoed context prefix such as "  12 >>> " or "  12   ".
+            candidate = re.sub(r"^\s*\d+\s*(>>>)?\s{1,4}", "", candidate)
+            if not candidate.strip():
+                continue
+            if candidate.strip().startswith("#"):
+                continue
+            return candidate
+        return ""
 
     def _reconstruct_diff(
         self, finding: SecurityFinding, old_text: str, new_text: str
@@ -314,6 +360,17 @@ class PatchGenerator:
             replacement = " " * indent + new_text.lstrip() + "\n"
             patched = all_lines.copy()
             patched[finding.line_start - 1] = replacement
+
+            # The replacement may reference a module the file does not import
+            # — shlex.quote without `import shlex` leaves the patch broken.
+            # The AST knows what is already imported and where the import
+            # block ends, so this is resolved mechanically rather than asked
+            # of the model.
+            if full_path.suffix == ".py":
+                completed, added = complete_imports("".join(patched))
+                if added:
+                    patched = completed.splitlines(keepends=True)
+
             diff_lines = list(
                 difflib.unified_diff(
                     all_lines,

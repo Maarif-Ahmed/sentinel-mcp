@@ -132,6 +132,9 @@ class FindingNormalizer:
             message=raw.message,
             snippet=snippet,
             is_dev_dependency=bool(raw.extra.get("is_dev_dependency", False)),
+            package_name=raw.extra.get("pkg_name") or None,
+            installed_version=raw.extra.get("installed_version") or None,
+            fixed_version=raw.extra.get("fixed_version") or None,
         )
 
     def _to_posix_relative(self, path_str: str) -> str | None:

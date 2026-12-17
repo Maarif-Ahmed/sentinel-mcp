@@ -189,6 +189,75 @@ def prompt_prod(case: dict) -> str:
 
 SHAPES = {"train": prompt_train, "prod": prompt_prod}
 
+
+# ---------------------------------------------------------------------------
+# Production pipeline
+#
+# PatchGenerator does not ask the model for a diff when the finding is on one
+# line. It asks for the OLD and NEW line, checks OLD against the real file,
+# and builds the diff with difflib. The model never writes diff structure, so
+# it cannot invent surrounding code. Prompting a model directly, as the raw
+# mode does, measures the fallback path instead of the one that ships.
+# ---------------------------------------------------------------------------
+
+
+class _LocalProvider:
+    """Adapts a loaded transformers model to the LLMProvider interface."""
+
+    def __init__(self, model, tokenizer, name: str, max_new: int) -> None:
+        self._model = model
+        self._tokenizer = tokenizer
+        self._name = name
+        self._max_new = max_new
+
+    @property
+    def model_id(self) -> str:
+        return self._name
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        return generate(
+            self._model, self._tokenizer, system_prompt, user_prompt, self._max_new
+        )
+
+
+def _materialise(case: dict, root: Path) -> "SecurityFinding":
+    """Write the case to a real file and build the finding that points at it."""
+    from sentinel.schemas import SecurityFinding
+
+    path = root / case["file"]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(case["code"]) + "\n", encoding="utf-8")
+
+    line = case["vuln_index"] + 1
+    return SecurityFinding(
+        canonical_id=case["name"],
+        scanner="bandit",
+        rule_id=case["rule"],
+        file_path=case["file"],
+        line_start=line,
+        line_end=line,
+        severity="high",
+        confidence="high",
+        cwe_id=case["cwe"],
+        message=case["desc"],
+    )
+
+
+def run_production(model, tokenizer, name: str, case: dict, max_new: int) -> tuple[str, str]:
+    """Return (patch_diff, generated_by) from the real PatchGenerator."""
+    import tempfile
+
+    from sentinel.remediation import PatchGenerator
+
+    with tempfile.TemporaryDirectory(prefix="sentinel-cmp-") as tmp:
+        root = Path(tmp)
+        finding = _materialise(case, root)
+        generator = PatchGenerator(
+            _LocalProvider(model, tokenizer, name, max_new), root, router=None
+        )
+        proposal = generator.generate(finding, None)
+        return proposal.patch_diff, proposal.generated_by
+
 # ---------------------------------------------------------------------------
 # Scoring — mirrors ModelRouter._structural_score
 # ---------------------------------------------------------------------------
@@ -306,6 +375,10 @@ def generate(model, tokenizer, system: str, user: str, max_new: int) -> str:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Compare base / v2 / v3 adapters")
+    p.add_argument("--pipeline", default="raw", choices=["raw", "production"],
+                   help="raw: prompt the model for a diff directly. "
+                        "production: go through PatchGenerator, which grounds "
+                        "single-line fixes via OLD/NEW + difflib.")
     p.add_argument("--shapes", nargs="+", default=["train", "prod"], choices=list(SHAPES))
     p.add_argument("--conditions", nargs="+", default=["base", "v2", "v3"])
     p.add_argument("--max-new", type=int, default=400)
@@ -326,26 +399,43 @@ def main() -> None:
         print(f"\n--- loading condition: {cond}", flush=True)
         model, tokenizer = load_for(cond)
 
-        for shape in args.shapes:
-            build = SHAPES[shape]
+        shapes = ["pipeline"] if args.pipeline == "production" else args.shapes
+        for shape in shapes:
             scores = []
+            grounded = 0
             t0 = time.time()
             for case in cases:
+                via = ""
                 try:
-                    out = generate(model, tokenizer, _SYSTEM, build(case), args.max_new)
+                    if args.pipeline == "production":
+                        out, via = run_production(
+                            model, tokenizer, cond, case, args.max_new
+                        )
+                        if "+difflib" in via:
+                            grounded += 1
+                    else:
+                        out = generate(
+                            model, tokenizer, _SYSTEM, SHAPES[shape](case), args.max_new
+                        )
                 except Exception as e:
                     out = f"# GENERATION FAILED: {type(e).__name__}: {e}"
                 s, checks = score(out, case)
                 scores.append(s)
                 raw.append({"shape": shape, "condition": cond, "case": case["name"],
-                            "score": s, "checks": checks, "output": out})
-                print(f"    [{shape}] {case['name']:<24} {s:.2f}", flush=True)
+                            "score": s, "checks": checks, "output": out,
+                            "generated_by": via})
+                tag = "  [grounded]" if "+difflib" in via else ""
+                print(f"    [{shape}] {case['name']:<24} {s:.2f}{tag}", flush=True)
             elapsed = time.time() - t0
             mean = sum(scores) / len(scores)
             passed = sum(1 for s in scores if s >= 0.7)
             results[(shape, cond)] = (mean, passed, elapsed)
+            extra = (
+                f"  grounded: {grounded}/{len(cases)}"
+                if args.pipeline == "production" else ""
+            )
             print(f"  {cond} / {shape}: mean={mean:.3f}  >=0.7: {passed}/{len(cases)}"
-                  f"  ({elapsed:.0f}s)", flush=True)
+                  f"{extra}  ({elapsed:.0f}s)", flush=True)
 
         free(model)
 

@@ -1,0 +1,259 @@
+rules:
+  # ---- Information disclosure ------------------------------------------------
+  - id: sentinel.js.error-disclosure
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'The caught error object is sent to the client; stack traces and driver messages leak internals.'
+    metadata:
+      category: security
+      cwe: [CWE-209]
+      confidence: medium
+      technology: [express, nodejs]
+    patterns:
+      - pattern-either:
+          - pattern: $RES.send($ERR)
+          - pattern: $RES.json($ERR)
+          - pattern: $RES.status(...).send($ERR)
+          - pattern: $RES.status(...).json($ERR)
+          - pattern: '$RES.json({..., $K: $ERR, ...})'
+          - pattern: '$RES.send({..., $K: $ERR, ...})'
+          - pattern: '$RES.status(...).json({..., $K: $ERR, ...})'
+          - pattern: '$RES.status(...).send({..., $K: $ERR, ...})'
+          - pattern: $RES.send($ERR.stack)
+          - pattern: $RES.status(...).send($ERR.stack)
+          - pattern: '$RES.json({..., $K: $ERR.stack, ...})'
+          - pattern: '$RES.status(...).json({..., $K: $ERR.stack, ...})'
+      - metavariable-regex:
+          metavariable: $ERR
+          regex: ^(err|error|e|ex|exception|dbErr|dberr)$
+      - metavariable-regex:
+          metavariable: $RES
+          regex: ^(res|response|resp|reply)$
+
+  # ---- Hardcoded secrets ----------------------------------------------------
+  - id: sentinel.js.hardcoded-secret-key
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'A signing, session or encryption key is a string literal in source; anyone with the code can forge sessions or tokens.'
+    metadata:
+      category: security
+      cwe: [CWE-321]
+      confidence: medium
+      technology: [nodejs]
+    patterns:
+      - pattern-either:
+          - pattern: '{..., $K: "$V", ...}'
+          - pattern: "{..., $K: '$V', ...}"
+          - pattern: $OBJ.$K = "$V"
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)^(secret|cookieSecret|sessionSecret|jwtSecret|signingKey|cryptoKey|encryptionKey|privateKey|secretKey|hmacSecret)$
+      - metavariable-regex:
+          metavariable: $V
+          regex: ^.{4,}$
+
+  - id: sentinel.js.jwt-hardcoded-secret
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'A JWT is signed or verified with a string literal secret.'
+    metadata:
+      category: security
+      cwe: [CWE-321]
+      confidence: high
+      technology: [jsonwebtoken]
+    pattern-either:
+      - pattern: $JWT.sign($PAYLOAD, "...", ...)
+      - pattern: $JWT.verify($TOKEN, "...", ...)
+
+  - id: sentinel.js.hardcoded-credential
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'A password, API key or token is a string literal in source.'
+    metadata:
+      category: security
+      cwe: [CWE-798]
+      confidence: medium
+      technology: [nodejs]
+    patterns:
+      - pattern-either:
+          - pattern: '{..., $K: "$V", ...}'
+          - pattern: "{..., $K: '$V', ...}"
+          - pattern: $OBJ.$K = "$V"
+          - pattern: var $K = "$V"
+          - pattern: let $K = "$V"
+          - pattern: const $K = "$V"
+      - metavariable-regex:
+          metavariable: $K
+          regex: (?i)^(password|passwd|pwd|pass|apiKey|api_key|apiSecret|accessKey|accessKeyId|secretAccessKey|authToken|token|dbPassword|db_password|zapApiKey|clientSecret|client_secret)$
+      - metavariable-regex:
+          metavariable: $V
+          regex: ^[^\s]{3,}$
+      - metavariable-regex:
+          metavariable: $V
+          regex: (?i)^(?!(password|token|changeme|your[-_ ]?.*|<.*>|xxx+|\*+|none|null|undefined|example.*)$)
+
+  - id: sentinel.js.credentials-in-connection-string
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'A connection string embeds a username and password.'
+    metadata:
+      category: security
+      cwe: [CWE-798]
+      confidence: high
+      technology: [nodejs]
+    pattern-regex: '["''`](postgres|postgresql|mysql|mongodb(\+srv)?|redis|amqp|mssql)://[^:/\s"''`@]+:[^@\s"''`]+@'
+
+  # ---- Cookies --------------------------------------------------------------
+  - id: sentinel.js.cookie-secure-false
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'The session cookie is configured with secure set to false, so it is sent over plain HTTP.'
+    metadata:
+      category: security
+      cwe: [CWE-614]
+      confidence: high
+      technology: [express]
+    pattern: "{..., secure: false, ...}"
+
+  - id: sentinel.js.session-cookie-without-secure
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'The session middleware does not set the cookie''s secure flag.'
+    metadata:
+      category: security
+      cwe: [CWE-614]
+      confidence: low
+      technology: [express-session]
+    patterns:
+      - pattern: '$S({..., secret: $X, ...})'
+      - pattern-not: '$S({..., cookie: {..., secure: $V, ...}, ...})'
+      - pattern-not: '$S({..., cookie: $C, ...})'
+      - metavariable-regex:
+          metavariable: $S
+          regex: ^(session|expressSession|cookieSession|require\(.express-session.\))$
+
+  # ---- NoSQL injection ------------------------------------------------------
+  - id: sentinel.js.nosql-injection
+    mode: taint
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'Request data is used inside a MongoDB query without being forced to a string; an object such as {"$ne": ""} changes the query.'
+    metadata:
+      category: security
+      cwe: [CWE-943]
+      confidence: low
+      technology: [mongodb, mongoose, express]
+    pattern-sources:
+      - pattern-either:
+          - pattern: $REQ.body
+          - pattern: $REQ.body.$KEY
+          - pattern: $REQ.query
+          - pattern: $REQ.query.$KEY
+          - pattern: $REQ.params.$KEY
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: String(...)
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+          - pattern: $X.toString()
+          - pattern: mongoSanitize(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $M.find($SINK, ...)
+              - pattern: $M.findOne($SINK, ...)
+              - pattern: $M.findOneAndUpdate($SINK, ...)
+              - pattern: $M.findOneAndDelete($SINK, ...)
+              - pattern: $M.updateOne($SINK, ...)
+              - pattern: $M.updateMany($SINK, ...)
+              - pattern: $M.deleteOne($SINK, ...)
+              - pattern: $M.deleteMany($SINK, ...)
+              - pattern: $M.countDocuments($SINK, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: (?i).*(user|model|collection|db|account|product|order|item|doc|notebook|post|note).*
+          - focus-metavariable: $SINK
+
+  - id: sentinel.js.mongo-where-operator
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 'A $where clause runs JavaScript inside the database; with request data it is code injection.'
+    metadata:
+      category: security
+      cwe: [CWE-943]
+      confidence: medium
+      technology: [mongodb]
+    pattern-either:
+      - pattern: '{..., $where: $X, ...}'
+      - pattern: "{..., '$where': $X, ...}"
+      - pattern: '{..., "$where": $X, ...}'
+
+  # ---- Passwords and deserialization -----------------------------------------
+  - id: sentinel.js.weak-password-hashing
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: 'A password is hashed with a fast general-purpose hash; use bcrypt, scrypt or argon2.'
+    metadata:
+      category: security
+      cwe: [CWE-916]
+      confidence: medium
+      technology: [nodejs]
+    patterns:
+      - pattern-either:
+          - pattern: $C.createHash(...).update($PW, ...)
+          - pattern: crypto.pbkdf2Sync($PW, $SALT, $ITER, ...)
+      - metavariable-regex:
+          metavariable: $PW
+          regex: (?i).*(pass(word|wd)?|pwd).*
+
+  - id: sentinel.js.unsafe-deserialization
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 'node-serialize''s unserialize executes functions embedded in its input; never use it on untrusted data.'
+    metadata:
+      category: security
+      cwe: [CWE-502]
+      confidence: high
+      technology: [node-serialize]
+    pattern-either:
+      - pattern: $S.unserialize(...)
+      - pattern: require("node-serialize")
+
+  # ---- SQL built by string concatenation -------------------------------------
+  - id: sentinel.js.sql-string-building
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: 'A SQL statement is built by concatenation or interpolation and then executed.'
+    metadata:
+      category: security
+      cwe: [CWE-89]
+      confidence: medium
+      technology: [nodejs]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: '"..." + $X'
+              - pattern: $X + "..."
+              - pattern: "`...${$X}...`"
+          - pattern-not: '"..." + "..."'
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: $DB.escape(...)
+          - pattern: mysql.escape(...)
+          - pattern: parseInt(...)
+          - pattern: Number(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.query($SINK, ...)
+              - pattern: $DB.one($SINK, ...)
+              - pattern: $DB.many($SINK, ...)
+              - pattern: $DB.any($SINK, ...)
+              - pattern: $DB.none($SINK, ...)
+              - pattern: $DB.oneOrNone($SINK, ...)
+              - pattern: $DB.manyOrNone($SINK, ...)
+              - pattern: $DB.all($SINK, ...)
+              - pattern: $DB.exec($SINK, ...)
+              - pattern: $DB.raw($SINK, ...)
+          - focus-metavariable: $SINK

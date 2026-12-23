@@ -22,11 +22,17 @@ _SOURCE_EXTENSIONS = {
     ".html", ".htm", ".ejs", ".jinja", ".jinja2", ".j2", ".djhtml", ".hbs",
     ".handlebars", ".mustache",
 }
+_VENDORED = (
+    "vendor", "bower_components", "third_party", "*.min.js",
+    "public/plugins", "public/lib", "public/vendor", "static/vendor", "static/lib",
+    "wwwroot/lib", "assets/vendor",
+)
 _RULES_DIR = Path(__file__).parent.parent / "rules"
 _DEFAULT_RULES = [
     _RULES_DIR / "semgrep.yml",
     _RULES_DIR / "semgrep-python.yml",
     _RULES_DIR / "semgrep-web.yml",
+    _RULES_DIR / "semgrep-js.yml",
 ]
 
 
@@ -62,8 +68,15 @@ class SemgrepAdapter(ScannerAdapter):
             and all(path.is_file() for path in rules)
         )
 
+    #: Files semgrep skipped in the last whole-repository run. A scan that
+    #: skipped files is partial, not clean, so the orchestrator reports these.
+    warnings: list[str] = []
+
     def run(self, repo_path: Path) -> list[RawFinding]:
-        return self._run(repo_path, [repo_path])
+        # One unparsable file (a minified library, a template with odd syntax)
+        # must not discard every finding in the other files.
+        self.warnings = []
+        return self._run(repo_path, [repo_path], strict=False)
 
     def run_paths(self, repo_path: Path, paths: list[Path]) -> list[RawFinding]:
         targets = [
@@ -71,9 +84,11 @@ class SemgrepAdapter(ScannerAdapter):
             if p.suffix.lower() in _SOURCE_EXTENSIONS
             and p.is_file()
         ]
-        return self._run(repo_path, targets) if targets else []
+        return self._run(repo_path, targets, strict=True) if targets else []
 
-    def _run(self, repo_path: Path, targets: list[Path]) -> list[RawFinding]:
+    def _run(
+        self, repo_path: Path, targets: list[Path], strict: bool = True
+    ) -> list[RawFinding]:
         exe = self._executable()
         if exe is None:
             raise ScannerNotAvailableError(
@@ -98,6 +113,10 @@ class SemgrepAdapter(ScannerAdapter):
             "--exclude", "node_modules", "--exclude", "dist", "--exclude", "build",
             "--exclude", ".venv", "--exclude", "venv", "--exclude", "coverage",
             "--exclude", "__pycache__",
+            # Vendored third-party code: advisories in it are the dependency
+            # scanner's business, and thousands of library files make a scan
+            # time out and report nothing at all.
+            *(arg for pattern in _VENDORED for arg in ("--exclude", pattern)),
             *(str(p) for p in targets),
         ]
         try:
@@ -125,7 +144,14 @@ class SemgrepAdapter(ScannerAdapter):
                 str(error.get("message") or error.get("type") or error)[:200]
                 for error in errors[:3]
             )
-            raise ScannerExecutionError(f"semgrep reported scan errors: {detail}")
+            if strict or not data.get("results"):
+                # With nothing to show for the files that did parse, a scan
+                # that skipped files cannot be told apart from a clean one.
+                # A rescan of one file that could not be read proves nothing.
+                raise ScannerExecutionError(f"semgrep reported scan errors: {detail}")
+            self.warnings = [
+                f"{len(errors)} file(s) skipped by semgrep, results are partial: {detail}"
+            ]
 
         findings: list[RawFinding] = []
         for item in data.get("results", []):

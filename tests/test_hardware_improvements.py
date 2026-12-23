@@ -183,6 +183,31 @@ def test_semgrep_adapter_rejects_partial_scan_errors(tmp_path: Path, monkeypatch
         SemgrepAdapter().run(tmp_path)
 
 
+def test_semgrep_adapter_keeps_findings_when_some_files_were_skipped(tmp_path: Path, monkeypatch):
+    from sentinel.scanners import semgrep as semgrep_module
+
+    monkeypatch.setattr(semgrep_module.shutil, "which", lambda _: "semgrep")
+    hit = {
+        "check_id": "sentinel.js.hardcoded-secret-key", "path": str(tmp_path / "a.js"),
+        "start": {"line": 1}, "end": {"line": 1},
+        "extra": {"severity": "WARNING", "message": "m", "metadata": {"cwe": ["CWE-321"]}},
+    }
+    (tmp_path / "a.js").write_text("x\n", encoding="utf-8")
+    import json as _json
+
+    monkeypatch.setattr(
+        semgrep_module.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(
+            returncode=0,
+            stdout=_json.dumps({"results": [hit], "errors": [{"message": "parse failed"}]}),
+            stderr="",
+        ),
+    )
+    adapter = SemgrepAdapter()
+    assert len(adapter.run(tmp_path)) == 1
+    assert "partial" in adapter.warnings[0]
+
+
 class _UnavailableScanner(ScannerAdapter):
     @property
     def name(self) -> str:

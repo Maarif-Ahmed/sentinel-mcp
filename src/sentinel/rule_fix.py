@@ -262,9 +262,31 @@ _TRANSFORMS: dict[str, tuple[Transform, Callable]] = {
 }
 
 
+_SQLCMD_META = {
+    "sql": Transform(
+        "parameterised query",
+        "String-built SQL lets input change the statement; a placeholder with the "
+        "value passed to execute() keeps the value out of the SQL text.",
+        "The placeholder style comes from the DB driver; a value that was quoted as a "
+        "number or text is now bound by the driver, which can change type coercion.",
+    ),
+    "cmd": Transform(
+        "argument list instead of a shell string",
+        "A shell string lets input add commands; an argument list runs one program "
+        "and passes each value as a single argument.",
+        "A value that begins with '-' can still be read as an option by the program, "
+        "and shell features (pipes, globs, variables) are no longer available.",
+    ),
+}
+
+
 def _kind_for(finding: SecurityFinding) -> str | None:
     rule = finding.rule_id
     short = rule.rsplit(".", 1)[-1]
+    if rule == "B608" or short == "sql-injection":
+        return "sql"
+    if rule in {"B602", "B605", "B604"} or short == "command-injection":
+        return "cmd"
     if rule == "B506" or short == "unsafe-deserialization":
         return "yaml"
     if rule == "B201":
@@ -289,7 +311,9 @@ def _candidate_calls(tree: ast.AST, line: int) -> list[ast.Call]:
     return sorted(starting, key=key) + sorted(spanning, key=key)
 
 
-def transform_source(source: str, finding: SecurityFinding) -> tuple[str, Transform] | None:
+def transform_source(
+    source: str, finding: SecurityFinding, repo_root: Path | None = None
+) -> tuple[str, Transform] | None:
     """Apply the rewrite for *finding* to *source*, or None if none applies.
 
     Imports are not touched here, so several findings in one file can be fixed
@@ -298,6 +322,11 @@ def transform_source(source: str, finding: SecurityFinding) -> tuple[str, Transf
     kind = _kind_for(finding)
     if kind is None:
         return None
+    if kind in _SQLCMD_META:
+        from sentinel.sqlcmd_fix import transform
+
+        done = transform(source, kind, finding.line_start, repo_root)
+        return (done.source, _SQLCMD_META[kind]) if done else None
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -343,7 +372,7 @@ class RuleTransformRemediator:
         except (ValueError, OSError):
             return None
 
-        result = transform_source(original, finding)
+        result = transform_source(original, finding, self._repo_root)
         if result is None:
             return None
         patched, meta = result

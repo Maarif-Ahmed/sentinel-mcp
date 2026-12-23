@@ -141,6 +141,13 @@ class ProposalValidator:
                 return result
 
             outcome, detail = RescanEngine(temp_root).rescan(finding)
+            if outcome is RescanOutcome.STILL_PRESENT and finding.scanner in {"bandit", "semgrep"}:
+                # A fingerprint is file + rule, so a file with two findings of
+                # one kind reports "still present" until both are fixed. What
+                # a patch must do is remove THIS one, which shows as one fewer.
+                outcome, detail = self._count_based(
+                    finding, original, source_path, patched, outcome, detail
+                )
             result["rescan_outcome"] = outcome.value
             result["detail"] = detail
             # None means the rescan could not run; it is not a pass. Only a
@@ -150,6 +157,28 @@ class ProposalValidator:
             elif outcome is RescanOutcome.STILL_PRESENT:
                 result["finding_undetected"] = False
         return result
+
+
+    @staticmethod
+    def _count_based(finding, original, source_path, patched, outcome, detail):
+        """Reclassify STILL_PRESENT when the patch removed one of several."""
+        counts: list[int | None] = []
+        for text in (original, patched):
+            with tempfile.TemporaryDirectory(prefix="sentinel-count-") as tmp:
+                root = Path(tmp)
+                target = root / finding.file_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+                counts.append(RescanEngine(root).fingerprint_count(finding))
+        before, after = counts
+        if before is None or after is None:
+            return outcome, detail
+        if after < before:
+            return RescanOutcome.CLEAR, (
+                f"{finding.rule_id} was reported {before} time(s) in {finding.file_path} "
+                f"and is now reported {after}: this instance is gone."
+            )
+        return outcome, detail
 
 
 class RescanOutcome(str, Enum):
@@ -219,6 +248,33 @@ class RescanEngine:
         self._bandit = BanditAdapter()
         self._semgrep = SemgrepAdapter()
         self._trivy = TrivyAdapter()
+
+    def fingerprint_count(self, finding: SecurityFinding) -> int | None:
+        """How many findings of this finding's rule and CWE are in its file."""
+        target_file = self._repo_root / finding.file_path
+        if not target_file.is_file():
+            return None
+        try:
+            if finding.scanner == "bandit":
+                if not self._bandit.is_available():
+                    return None
+                raw = self._bandit.run(target_file.parent)
+            elif finding.scanner == "semgrep":
+                if not self._semgrep.is_available():
+                    return None
+                raw = self._semgrep.run_paths(self._repo_root, [target_file])
+            else:
+                return None
+            normalized = self._normalizer.normalize(raw)
+        except Exception:
+            return None
+        # Same rule, not just same CWE: replacing a shell call with an argument
+        # list leaves bandit's low-severity B603 (same CWE) in place, but B605
+        # and B602 - the finding being fixed - are gone.
+        return sum(
+            1 for f in normalized
+            if f.fingerprint == finding.fingerprint and f.rule_id == finding.rule_id
+        )
 
     def rescan(self, original_finding: SecurityFinding) -> tuple[RescanOutcome, str]:
         """Rescan and report whether an equivalent finding is still present."""

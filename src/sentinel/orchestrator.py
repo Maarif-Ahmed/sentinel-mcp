@@ -109,6 +109,10 @@ class ScanOrchestrator:
             try:
                 raw = scanner.run(repo_path)
                 all_raw.extend(raw)
+                for note in getattr(scanner, "warnings", None) or []:
+                    errors.append(
+                        {"scanner": scanner.name, "status": "partial", "detail": note}
+                    )
             except ScannerNotAvailableError as e:
                 errors.append(
                     {"scanner": scanner.name, "status": "unavailable", "detail": str(e)}

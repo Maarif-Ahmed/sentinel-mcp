@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -39,7 +40,7 @@ from pathlib import Path
 from benchmarks.harness import _build_scanners
 from sentinel.orchestrator import ScanOrchestrator
 
-_RESULTS = Path(__file__).parent / "results" / "realvuln"
+_RESULTS = Path(os.environ.get("SENTINEL_RV_RESULTS") or Path(__file__).parent / "results" / "realvuln")
 LINE_WINDOW = 10
 PROVENANCE = "realvuln-manual-review"
 

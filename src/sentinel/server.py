@@ -333,6 +333,12 @@ def propose_fix(finding_id: str, repo_path: str) -> dict:
             )
 
     if proposal is None:
+        # Next, a fixed rewrite (yaml.safe_load, debug=False, ...): the safe
+        # form is one conventional spelling, so there is nothing to infer.
+        from sentinel.rule_fix import RuleTransformRemediator
+        proposal = RuleTransformRemediator(resolved).generate(ef.finding)
+
+    if proposal is None:
         from sentinel.remediation import PatchGenerator
         generator = PatchGenerator(_get_llm(), resolved, router=_get_router())
         proposal = generator.generate(ef.finding, ef.context)

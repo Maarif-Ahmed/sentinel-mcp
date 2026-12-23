@@ -176,7 +176,11 @@ class RiskAssessment(BaseModel):
 #
 # 'rule_based' is also excluded: it produces `# nosec` suppressions, which
 # hide a finding rather than fix it, and must never be applied unattended.
-DETERMINISTIC_PATCH_SOURCES = frozenset({"advisory_database"})
+#
+# 'rule_transform' is a fixed AST rewrite with one conventional safe spelling
+# (yaml.load -> yaml.safe_load, debug=True -> False, ...). No content is
+# inferred. It still passes preview, the project's tests and rollback.
+DETERMINISTIC_PATCH_SOURCES = frozenset({"advisory_database", "rule_transform"})
 
 
 class RemediationProposal(BaseModel):

@@ -1,4 +1,4 @@
-"""Optional Semgrep adapter: bundled JavaScript/TypeScript and Python rule sets."""
+"""Optional Semgrep adapter: bundled JavaScript/TypeScript, Python and web-template rule sets."""
 
 from __future__ import annotations
 
@@ -16,9 +16,18 @@ from sentinel.scanners.base import (
 from sentinel.schemas import RawFinding
 
 _SEVERITY = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
-_SOURCE_EXTENSIONS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py"}
+_SOURCE_EXTENSIONS = {
+    ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py",
+    # Templates, scanned in generic mode by semgrep-web.yml.
+    ".html", ".htm", ".ejs", ".jinja", ".jinja2", ".j2", ".djhtml", ".hbs",
+    ".handlebars", ".mustache",
+}
 _RULES_DIR = Path(__file__).parent.parent / "rules"
-_DEFAULT_RULES = [_RULES_DIR / "semgrep.yml", _RULES_DIR / "semgrep-python.yml"]
+_DEFAULT_RULES = [
+    _RULES_DIR / "semgrep.yml",
+    _RULES_DIR / "semgrep-python.yml",
+    _RULES_DIR / "semgrep-web.yml",
+]
 
 
 class SemgrepAdapter(ScannerAdapter):

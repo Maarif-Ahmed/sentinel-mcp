@@ -17,6 +17,16 @@ design history stays readable; contradicted lines carry a pointer here.
 | 11: 73% auto-remediable | 17 of 40 Flask advisories within-major (5 patches, 0 reverted); 40 of 40 with majors allowed. 7 code findings have fixed rewrites, all confirmed by rescan. | The 73% counted advisories that *have* a fix, not ones safe to apply unattended. |
 | 06: fine-tuned adapters ship | Neither adapter beat the base model; the adapters were never uploaded and are lost. | See README, Fine-tuning. |
 
+## Added since: web-layer detection
+
+| Addition | What it covers | Measured on RealVuln (976 listed vulnerabilities) |
+|---|---|---|
+| `rules/semgrep-web.yml` | Template XSS (`|safe`, `<%-`, `autoescape off`), Django `csrf_exempt`/`mark_safe`, framework and Express reflected XSS, `innerHTML` | XSS 4 to 38 of 121 |
+| `scanners/webcheck.py` | Project-level absence checks: no CSRF protection, no authentication on a route. Parses source, executes nothing. | CSRF 0 to 25 of 47, missing authentication 0 to 10 of 34 |
+
+Overall recall 16.5% to 24.1%. Precision against the list is modest (18-50%
+by rule) and these findings are low confidence by design.
+
 ## Threat-model additions (supplements 07)
 
 - **Target code execution (test runner).** Opt-in, off by default. Residual

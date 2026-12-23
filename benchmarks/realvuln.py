@@ -119,7 +119,7 @@ def main() -> None:
     p.add_argument("--gt-dir", required=True)
     p.add_argument("--repos", required=True)
     p.add_argument("--languages", nargs="+", default=["python", "javascript"])
-    p.add_argument("--scanners", nargs="+", default=["bandit", "semgrep"])
+    p.add_argument("--scanners", nargs="+", default=["bandit", "semgrep", "webcheck"])
     p.add_argument("--strict", action="store_true", help="report on the strong-label rows only (both files are always written)")
     p.add_argument("--only", nargs="+", default=None)
     args = p.parse_args()

@@ -1,0 +1,227 @@
+# Web-layer rules: templates, CSRF and framework XSS sinks.
+#
+# Most reflected and stored XSS in a server-rendered application is not in the
+# Python or JavaScript at all. It is in the template, where the author turned
+# escaping off (`|safe`, `<%- %>`, `{% autoescape off %}`). Templates are
+# scanned in generic mode against these patterns; there is no data flow, so
+# each says only that escaping is disabled at that point. Whether the value is
+# attacker-controlled is for a reviewer to decide, which is why the template
+# rules carry low confidence.
+#
+# Absence checks that need the whole project (is any CSRF protection
+# installed? does a route have any auth?) are not expressible here and live in
+# scanners/webcheck.py.
+
+rules:
+  # ---------------------------------------------------------------- templates
+  - id: sentinel.template.safe-filter
+    languages: [generic]
+    severity: WARNING
+    message: A template value is marked safe and rendered without HTML escaping.
+    metadata: {category: security, cwe: [CWE-79], confidence: low, technology: [jinja2, django]}
+    paths:
+      include: ["*.html", "*.htm", "*.jinja", "*.jinja2", "*.j2", "*.djhtml"]
+    pattern-regex: '\{\{[^}\n]*\|\s*safe\s*(?:\|[^}\n]*)?\}\}'
+
+  - id: sentinel.template.autoescape-off
+    languages: [generic]
+    severity: WARNING
+    message: Autoescaping is switched off for a block of this template.
+    metadata: {category: security, cwe: [CWE-79], confidence: medium, technology: [jinja2, django]}
+    paths:
+      include: ["*.html", "*.htm", "*.jinja", "*.jinja2", "*.j2", "*.djhtml"]
+    pattern-regex: '\{%-?\s*autoescape\s+(?:off|false)\s*-?%\}'
+
+  - id: sentinel.template.ejs-unescaped-output
+    languages: [generic]
+    severity: WARNING
+    message: EJS `<%-` writes a value into the page without HTML escaping.
+    metadata: {category: security, cwe: [CWE-79], confidence: low, technology: [ejs, express]}
+    paths:
+      include: ["*.ejs"]
+    pattern-regex: '<%-\s*(?!\s*(?:include|partial|layout|body|block|yield|script|stylesheet)\b)(?!\s*[\w.]*\s*\(\s*[''"][\w./-]+[''"]\s*\)\s*%>)[^%]+%>'
+
+  - id: sentinel.template.triple-brace
+    languages: [generic]
+    severity: WARNING
+    message: A Handlebars/Mustache triple-brace expression is rendered without escaping.
+    metadata: {category: security, cwe: [CWE-79], confidence: low, technology: [handlebars, mustache]}
+    paths:
+      include: ["*.hbs", "*.handlebars", "*.mustache", "*.html"]
+    pattern-regex: '\{\{\{[^}\n]+\}\}\}'
+
+  - id: sentinel.template.innerhtml-concatenation
+    languages: [generic]
+    severity: WARNING
+    message: Markup is built by concatenation and assigned to innerHTML in an inline script.
+    metadata: {category: security, cwe: [CWE-79], confidence: low, technology: [javascript]}
+    paths:
+      include: ["*.html", "*.htm", "*.ejs", "*.jinja", "*.jinja2", "*.j2", "*.hbs"]
+    pattern-regex: '\.innerHTML\s*\+?=[^;\n]*\+'
+
+  # A POST form without a CSRF token is deliberately not reported. Under
+  # Django's CSRF middleware such a form is rejected, not exploitable, and with
+  # no protection installed the route itself is already reported by
+  # scanners/webcheck.py. Measured against RealVuln, a form-level rule added 50
+  # alarms for 1 listed vulnerability.
+
+  # ------------------------------------------------------------------- python
+  - id: sentinel.python.django-csrf-exempt
+    languages: [python]
+    severity: WARNING
+    message: This view opts out of Django's CSRF protection.
+    metadata: {category: security, cwe: [CWE-352], confidence: high, technology: [django]}
+    patterns:
+      - pattern-either:
+          - pattern: |
+              @csrf_exempt
+              def $F(...): ...
+          - pattern: |
+              @csrf_exempt
+              async def $F(...): ...
+          - pattern: |
+              @django.views.decorators.csrf.csrf_exempt
+              def $F(...): ...
+          - pattern: |
+              @method_decorator(csrf_exempt, ...)
+              class $C(...): ...
+          - pattern: csrf_exempt($F)
+
+  - id: sentinel.python.django-mark-safe
+    languages: [python]
+    severity: WARNING
+    message: mark_safe disables escaping for a value that is not a literal.
+    metadata: {category: security, cwe: [CWE-79], confidence: medium, technology: [django]}
+    patterns:
+      - pattern-either:
+          - pattern: mark_safe($X)
+          - pattern: django.utils.safestring.mark_safe($X)
+          - pattern: SafeString($X)
+          - pattern: SafeText($X)
+      - pattern-not: mark_safe("...")
+      - pattern-not: SafeString("...")
+
+  - id: sentinel.python.xss-framework-response
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is written into an HTML response without escaping.
+    metadata: {category: security, cwe: [CWE-79], confidence: medium, technology: [django, tornado, aiohttp, fastapi]}
+    pattern-sources:
+      # Django
+      - patterns:
+          - pattern-either:
+              - pattern: request.GET
+              - pattern: request.POST
+              - pattern: request.COOKIES
+              - pattern: request.META
+              - pattern: request.body
+      # aiohttp
+      - pattern: request.query
+      - pattern: request.match_info
+      - pattern: await request.post()
+      - pattern: await request.text()
+      # Tornado
+      - pattern: self.get_argument(...)
+      - pattern: self.get_query_argument(...)
+      - pattern: self.get_body_argument(...)
+      - pattern: self.request.arguments
+      # FastAPI / Starlette handler parameters
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex: {metavariable: $M, regex: '^(get|post|put|delete|patch)$'}
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: HttpResponse($X, ...)
+              - pattern: django.http.HttpResponse($X, ...)
+              - pattern: HTMLResponse($X, ...)
+              - pattern: HTMLResponse(content=$X, ...)
+              - pattern: fastapi.responses.HTMLResponse($X, ...)
+              - pattern: web.Response(text=$X, ...)
+              - pattern: web.Response(body=$X, ...)
+              - pattern: self.write($X)
+              - pattern: self.finish($X)
+          - focus-metavariable: $X
+    pattern-sanitizers:
+      - pattern: html.escape(...)
+      - pattern: django.utils.html.escape(...)
+      - pattern: django.utils.html.conditional_escape(...)
+      - pattern: escape(...)
+      - pattern: conditional_escape(...)
+      - pattern: markupsafe.escape(...)
+      - pattern: bleach.clean(...)
+      - pattern: tornado.escape.xhtml_escape(...)
+      - pattern: xhtml_escape(...)
+      - pattern: json.dumps(...)
+      - pattern: int(...)
+      - pattern: float(...)
+
+  # --------------------------------------------------------------- javascript
+  - id: sentinel.express.reflected-xss
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data is written into an HTML response without escaping.
+    metadata: {category: security, cwe: [CWE-79], confidence: medium, technology: [express, nodejs]}
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.cookies
+              - pattern: $REQ.headers
+          - metavariable-regex: {metavariable: $REQ, regex: '^(req|request)$'}
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $RES.send($X)
+              - pattern: $RES.write($X)
+              - pattern: $RES.end($X)
+          - metavariable-regex: {metavariable: $RES, regex: '^(res|response)$'}
+          - focus-metavariable: $X
+    pattern-sanitizers:
+      - pattern: escapeHtml(...)
+      - pattern: escape(...)
+      - pattern: he.encode(...)
+      - pattern: he.escape(...)
+      - pattern: sanitizeHtml(...)
+      - pattern: DOMPurify.sanitize(...)
+      - pattern: xss(...)
+      - pattern: validator.escape(...)
+      - pattern: encodeURIComponent(...)
+      - pattern: parseInt(...)
+      - pattern: Number(...)
+      - pattern: JSON.stringify(...)
+
+  - id: sentinel.js.innerhtml-dynamic
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: A non-literal value is assigned to innerHTML, outerHTML or passed to document.write.
+    metadata: {category: security, cwe: [CWE-79], confidence: low, technology: [javascript, react]}
+    patterns:
+      - pattern-either:
+          - pattern: $E.innerHTML = $X
+          - pattern: $E.innerHTML += $X
+          - pattern: $E.outerHTML = $X
+          - pattern: document.write($X)
+          - pattern: document.writeln($X)
+          - pattern: "<$TAG dangerouslySetInnerHTML={{__html: $X}} />"
+      - pattern-not: $E.innerHTML = "..."
+      - pattern-not: $E.innerHTML = ""
+      - pattern-not: document.write("...")
+      - metavariable-pattern:
+          metavariable: $X
+          patterns:
+            - pattern-not: '"..."'
+            - pattern-not: '`...`'

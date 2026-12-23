@@ -50,7 +50,7 @@ class SecurityFinding(BaseModel):
 
     id: str = Field(default_factory=lambda: str(uuid4()))
     canonical_id: str  # sha256(posix_file_path + str(line_start) + (cwe_id or rule_id))
-    scanner: Literal["bandit", "trivy", "semgrep"]
+    scanner: Literal["bandit", "trivy", "semgrep", "webcheck"]
     rule_id: str
     file_path: str  # POSIX path relative to repository root
     line_start: int

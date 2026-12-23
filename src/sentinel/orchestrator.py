@@ -19,6 +19,7 @@ from sentinel.scanners.bandit import BanditAdapter
 from sentinel.scanners.base import ScannerAdapter, ScannerNotAvailableError
 from sentinel.scanners.semgrep import SemgrepAdapter
 from sentinel.scanners.trivy import TrivyAdapter
+from sentinel.scanners.webcheck import WebCheckAdapter
 from sentinel.schemas import (
     AuditEvent,
     ContextAnnotation,
@@ -60,6 +61,7 @@ class ScanOrchestrator:
             BanditAdapter(),
             TrivyAdapter(),
             SemgrepAdapter(),
+            WebCheckAdapter(),
         ]
         self._ranker: RankerProvider = ranker or RuleBasedRanker()
 

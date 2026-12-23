@@ -144,7 +144,7 @@ def scan_repository(
     Args:
         repo_path: Absolute path to the repository root on the local machine.
         scanners: Optional list to run a subset. Valid values:
-                  ["bandit", "trivy", "semgrep"].
+                  ["bandit", "trivy", "semgrep", "webcheck"].
                   Defaults to all available scanners.
 
     Returns:

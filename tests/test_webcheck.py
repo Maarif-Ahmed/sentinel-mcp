@@ -126,3 +126,50 @@ def test_run_paths_filters_to_requested_files(tmp_path):
     _scan(tmp_path, {"a.py": FLASK, "b.py": FLASK.replace("/transfer", "/pay")})
     only_a = WebCheckAdapter().run_paths(tmp_path, [tmp_path / "a.py"])
     assert {Path(f.file_path).name for f in only_a} == {"a.py"}
+
+
+def test_admin_route_with_only_a_login_check_lacks_authorization(tmp_path):
+    src = (
+        "from flask import Flask\napp = Flask(__name__)\n"
+        "@app.route('/admin/users')\n@login_required\ndef users():\n    return 'x'\n"
+    )
+    assert "missing-authorization" in _rules(_scan(tmp_path, {"a.py": src}))
+    with_role = src.replace("@login_required", "@login_required\n@admin_required")
+    assert "missing-authorization" not in _rules(_scan(tmp_path / "b", {"a.py": with_role}))
+
+
+def test_express_object_lookup_without_owner_check(tmp_path):
+    bad = (
+        "const router = require('express').Router();\n"
+        "router.get('/orders/:id', auth, (req, res) => {\n"
+        "  Order.findById(req.params.id).then(o => res.json(o));\n"
+        "});\n"
+    )
+    assert "object-access-without-owner-check" in _rules(_scan(tmp_path, {"r.js": bad}))
+    good = bad.replace("findById(req.params.id)", "findOne({_id: req.params.id, owner: req.user.id})")
+    assert "object-access-without-owner-check" not in _rules(_scan(tmp_path / "b", {"r.js": good}))
+
+
+IDOR = (
+    "from flask import Flask\napp = Flask(__name__)\n"
+    "@app.route('/orders/<order_id>')\n"
+    "def order(order_id):\n"
+    "    return Order.query.get(order_id).to_json()\n"
+)
+
+
+def test_python_record_lookup_by_request_id_without_owner_check(tmp_path):
+    assert "object-access-without-owner-check" in _rules(_scan(tmp_path, {"a.py": IDOR}))
+
+
+def test_python_owner_check_clears_it(tmp_path):
+    checked = IDOR.replace(
+        "    return Order.query.get(order_id).to_json()",
+        "    o = Order.query.get(order_id)\n    if o.owner_id != current_user.id:\n        abort(403)\n    return o.to_json()",
+    )
+    assert "object-access-without-owner-check" not in _rules(_scan(tmp_path, {"a.py": checked}))
+
+
+def test_route_without_an_id_or_data_access_is_not_idor(tmp_path):
+    plain = IDOR.replace("order_id", "slug").replace("Order.query.get(slug).to_json()", "'ok'")
+    assert "object-access-without-owner-check" not in _rules(_scan(tmp_path, {"a.py": plain}))

@@ -28,6 +28,13 @@ Missing authentication (CWE-306) is reported for a route only when
     middleware or dependency, no session/user lookup, no call to a function
     with an auth-like name.
 
+Access control adds two more, both low confidence:
+  - missing authorization (CWE-862): an admin-style path guarded only by a
+    login check, with no role, permission or ownership evidence;
+  - object access without an owner check (CWE-639) in Express handlers: a
+    record fetched or changed by a request identifier with no reference to the
+    caller. (Python is covered by the Semgrep taint rule of the same name.)
+
 Findings are low confidence. They say "this looks unguarded", not "this is
 exploitable", and a reviewer is expected to confirm.
 """
@@ -91,6 +98,24 @@ _JS_ROUTER_OBJECT = re.compile(r"^(?:app|router|routes?|api|server|\w*[Rr]outer|
 _JS_METHODS = ("get", "post", "put", "delete", "patch", "all")
 
 
+_ROLE_WORD = re.compile(
+    r"admin|role|permission|is_staff|is_superuser|has_perm|can_|privilege|scope|"
+    r"policy|acl|rbac|superuser|moderator|owner",
+    re.IGNORECASE,
+)
+_ADMIN_PATH = re.compile(r"admin|manage|role|privilege|superuser|moderat|all-users|users/all", re.IGNORECASE)
+_JS_OWNER_USE = re.compile(
+    r"req\.(?:user|session|auth)|res\.locals\.user|userId|user_id|ownerId|owner|"
+    r"currentUser|isOwner|decoded|jwt|token",
+    re.IGNORECASE,
+)
+_JS_ID_USE = re.compile(r"req\.(?:params|query|body)\.\w*(?:id|Id|ID)\b|req\.params\b")
+_JS_DATA_CALL = re.compile(
+    r"findById|findOne|findByPk|findOneAnd|findByIdAnd|deleteOne|deleteMany|updateOne|"
+    r"\.destroy\(|\.query\(|\.get\(\s*req|\.run\(|\.all\(|\.exec\(",
+)
+
+
 @dataclass
 class _Route:
     file: Path
@@ -99,6 +124,8 @@ class _Route:
     path: str
     guarded_by_token: bool
     looks_authenticated: bool
+    has_role_evidence: bool = False
+    idor_candidate: bool = False
 
 
 def _iter_files(repo: Path, suffixes: tuple[str, ...]):
@@ -169,7 +196,7 @@ def _route_methods(decorator: ast.expr) -> tuple[set[str], str] | None:
 
 
 def _body_looks_authenticated(fn: ast.AST) -> bool:
-    for node in ast.walk(fn):
+    for node in _body_nodes(fn):
         if isinstance(node, ast.Name) and node.id in {"session", "current_user"}:
             return True
         if isinstance(node, ast.Attribute):
@@ -187,6 +214,29 @@ def _body_looks_authenticated(fn: ast.AST) -> bool:
     return False
 
 
+def _body_nodes(fn: ast.AST):
+    """Nodes inside the function body, not its decorators or signature: the
+    route decorator's own path string ('/admin/users') is not evidence."""
+    for stmt in getattr(fn, "body", []):
+        yield from ast.walk(stmt)
+
+
+def _body_mentions(fn: ast.AST, pattern: re.Pattern[str]) -> bool:
+    for node in _body_nodes(fn):
+        name = None
+        if isinstance(node, ast.Name):
+            name = node.id
+        elif isinstance(node, ast.Attribute):
+            name = node.attr
+        elif isinstance(node, ast.arg):
+            name = node.arg
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            name = node.value
+        if name and pattern.search(name):
+            return True
+    return False
+
+
 def _params_use_auth_dependency(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     defaults = [*fn.args.defaults, *[d for d in fn.args.kw_defaults if d is not None]]
     for default in defaults:
@@ -197,6 +247,30 @@ def _params_use_auth_dependency(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> b
                 if _AUTH_WORD.search(text):
                     return True
     return False
+
+
+_ID_NAME = re.compile(r"(?:^|_)(?:id|pk|uid|uuid)$|^id[_a-z]*$", re.IGNORECASE)
+_OWNER_NAME = re.compile(
+    r"current_user|^user$|identity|owner|^session$|request_user|authenticated|^auth$|^me$",
+    re.IGNORECASE,
+)
+_DATA_CALL = re.compile(r"query|objects|execute|cursor|\bdb\b|\.get_or_404|first_or_404|find_one|collection|conn\.")
+
+
+def _idor_candidate(fn: ast.AST, route_path: str) -> bool:
+    """Record access by a caller-supplied id with no sign of an ownership check."""
+    args = [a.arg for a in fn.args.args] if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
+    path_vars = re.findall(r"<(?:\w+:)?(\w+)>|\{(\w+)\}", route_path)
+    names = args + [n for pair in path_vars for n in pair if n]
+    if not any(_ID_NAME.search(n) for n in names):
+        return False
+    touches_data = any(
+        isinstance(n, ast.Call) and _DATA_CALL.search(ast.unparse(n.func))
+        for n in ast.walk(fn)
+    )
+    if not touches_data:
+        return False
+    return not (_body_looks_authenticated(fn) or _body_mentions(fn, _OWNER_NAME))
 
 
 def _python_routes(path: Path, source: str) -> list[_Route]:
@@ -226,7 +300,11 @@ def _python_routes(path: Path, source: str) -> list[_Route]:
             or _params_use_auth_dependency(node)
             or _body_looks_authenticated(node)
         )
-        routes.append(_Route(path, node.lineno, methods, route_path, guarded, authed))
+        role = bool(_ROLE_WORD.search(deco_text)) or _body_mentions(node, _ROLE_WORD)
+        routes.append(_Route(
+            path, node.lineno, methods, route_path, guarded, authed, role,
+            idor_candidate=_idor_candidate(node, route_path),
+        ))
     return routes
 
 
@@ -288,6 +366,12 @@ def _javascript_routes(path: Path, source: str) -> list[_Route]:
             path, _line_of(source, index), methods, route_path,
             guarded_by_token=bool(_TOKEN_AUTH.search(args)),
             looks_authenticated=bool(_JS_AUTH_USE.search(args)),
+            has_role_evidence=bool(_ROLE_WORD.search(args)),
+            idor_candidate=bool(
+                (_JS_ID_USE.search(args) or re.search(r":\w*id\b", route_path, re.IGNORECASE))
+                and _JS_DATA_CALL.search(args)
+                and not _JS_OWNER_USE.search(args)
+            ),
         ))
 
     for match in _JS_DIRECT.finditer(source):
@@ -388,6 +472,42 @@ class WebCheckAdapter(ScannerAdapter):
                     "but no CSRF protection is installed anywhere in the project."
                 ),
                 cwe_id="CWE-352",
+                extra={"path": route.path, "methods": sorted(route.method_set)},
+            ))
+
+        # Signed in, but nothing says the caller may do *this*: an admin-style
+        # path with login-only protection.
+        if (
+            route.looks_authenticated
+            and not route.has_role_evidence
+            and _ADMIN_PATH.search(route.path)
+        ):
+            out.append(RawFinding(
+                scanner="webcheck",
+                rule_id="sentinel.webcheck.missing-authorization",
+                file_path=str(route.file),
+                line_start=route.line, line_end=route.line,
+                severity="medium", confidence="low",
+                message=(
+                    "This administrative route checks that the caller is signed in but "
+                    "shows no role, permission or ownership check."
+                ),
+                cwe_id="CWE-862",
+                extra={"path": route.path, "methods": sorted(route.method_set)},
+            ))
+
+        if route.idor_candidate:
+            out.append(RawFinding(
+                scanner="webcheck",
+                rule_id="sentinel.webcheck.object-access-without-owner-check",
+                file_path=str(route.file),
+                line_start=route.line, line_end=route.line,
+                severity="medium", confidence="low",
+                message=(
+                    "A record is looked up or changed by an identifier from the request, "
+                    "with no check that it belongs to the caller."
+                ),
+                cwe_id="CWE-639",
                 extra={"path": route.path, "methods": sorted(route.method_set)},
             ))
 

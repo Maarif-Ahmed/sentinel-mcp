@@ -225,3 +225,181 @@ rules:
           patterns:
             - pattern-not: '"..."'
             - pattern-not: '`...`'
+
+  # --------------------------------------------------------------------- ssrf
+  - id: sentinel.python.ssrf
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data decides which URL or host the server connects to.
+    metadata: {category: security, cwe: [CWE-918], confidence: medium, technology: [python, flask, django, fastapi]}
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|GET|POST|COOKIES|query_params|query|match_info)$
+      - pattern: request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: $FORM.$FIELD.data
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex: {metavariable: $M, regex: '^(route|get|post|put|delete|patch)$'}
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.$M($URL, ...)
+              - pattern: requests.$M(url=$URL, ...)
+              - pattern: httpx.$M($URL, ...)
+              - pattern: httpx.$M(url=$URL, ...)
+              - pattern: $S.$M($URL, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(get|post|put|patch|delete|head|options|request|stream)$
+          - metavariable-regex:
+              metavariable: $S
+              regex: ^(requests|httpx|session|client|s|http|self\.session|self\.client|AsyncClient|aiohttp)$
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern-either:
+              - pattern: requests.request($METHOD, $URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: urlopen($URL, ...)
+              - pattern: urllib.request.Request($URL, ...)
+              - pattern: urllib.request.urlretrieve($URL, ...)
+              - pattern: urllib2.urlopen($URL, ...)
+              - pattern: http.client.HTTPConnection($URL, ...)
+              - pattern: http.client.HTTPSConnection($URL, ...)
+              - pattern: HTTPConnection($URL, ...)
+              - pattern: HTTPSConnection($URL, ...)
+              - pattern: socket.create_connection(($URL, ...), ...)
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      - pattern: urllib.parse.quote(...)
+      - pattern: quote(...)
+      - pattern: int(...)
+      - pattern: is_safe_url(...)
+      - pattern: validate_url(...)
+      - pattern: is_allowed_url(...)
+      - pattern: ipaddress.ip_address(...)
+
+  # A helper that takes a URL and fetches it. Whoever calls it decides whether
+  # that URL is attacker-controlled; the rule cannot see the callers, so it is
+  # reported at low confidence as an exposure to review.
+  - id: sentinel.python.ssrf-url-parameter
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: A function fetches a URL it is handed, with no check on the destination. If any caller passes request data this is SSRF.
+    metadata: {category: security, cwe: [CWE-918], confidence: low, technology: [python]}
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex: {metavariable: $X, regex: '^(url|uri|user_input|target_url|remote_url|endpoint|link|webhook_url|image_url)$'}
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: requests.$M($URL, ...)
+              - pattern: requests.$M(url=$URL, ...)
+              - pattern: httpx.$M($URL, ...)
+              - pattern: httpx.$M(url=$URL, ...)
+              - pattern: $S.$M($URL, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(get|post|put|patch|delete|head|options|request|stream)$
+          - metavariable-regex:
+              metavariable: $S
+              regex: ^(requests|httpx|session|client|s|http|self\.session|self\.client|AsyncClient|aiohttp)$
+          - focus-metavariable: $URL
+      - patterns:
+          - pattern-either:
+              - pattern: requests.request($METHOD, $URL, ...)
+              - pattern: urllib.request.urlopen($URL, ...)
+              - pattern: urlopen($URL, ...)
+              - pattern: urllib.request.Request($URL, ...)
+              - pattern: urllib.request.urlretrieve($URL, ...)
+              - pattern: urllib2.urlopen($URL, ...)
+              - pattern: http.client.HTTPConnection($URL, ...)
+              - pattern: http.client.HTTPSConnection($URL, ...)
+              - pattern: HTTPConnection($URL, ...)
+              - pattern: HTTPSConnection($URL, ...)
+              - pattern: socket.create_connection(($URL, ...), ...)
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      - pattern: urllib.parse.quote(...)
+      - pattern: quote(...)
+      - pattern: int(...)
+      - pattern: is_safe_url(...)
+      - pattern: validate_url(...)
+      - pattern: is_allowed_url(...)
+      - pattern: ipaddress.ip_address(...)
+
+  - id: sentinel.js.ssrf
+    mode: taint
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Request data decides which URL or host the server connects to.
+    metadata: {category: security, cwe: [CWE-918], confidence: medium, technology: [express, nodejs]}
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.query
+              - pattern: $REQ.params
+              - pattern: $REQ.body
+              - pattern: $REQ.headers
+          - metavariable-regex: {metavariable: $REQ, regex: '^(req|request)$'}
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: fetch($URL, ...)
+              - pattern: axios($URL, ...)
+              - pattern: axios.$M($URL, ...)
+              - pattern: "axios({url: $URL, ...})"
+              - pattern: got($URL, ...)
+              - pattern: got.$M($URL, ...)
+              - pattern: needle($M, $URL, ...)
+              - pattern: needle.$M($URL, ...)
+              - pattern: request($URL, ...)
+              - pattern: "request({url: $URL, ...})"
+              - pattern: "request({uri: $URL, ...})"
+              - pattern: request.$M($URL, ...)
+              - pattern: superagent.$M($URL, ...)
+              - pattern: http.get($URL, ...)
+              - pattern: https.get($URL, ...)
+              - pattern: http.request($URL, ...)
+              - pattern: https.request($URL, ...)
+              - pattern: $C.get($URL, ...)
+          - metavariable-regex:
+              metavariable: $URL
+              regex: "^(?!['\"`]https?://[^$]*['\"`]$).*"
+          - focus-metavariable: $URL
+    pattern-sanitizers:
+      - pattern: encodeURIComponent(...)
+      - pattern: parseInt(...)
+      - pattern: Number(...)
+      - pattern: isSafeUrl(...)
+      - pattern: validateUrl(...)
+
+  # Access control by identifier (a record fetched with an id from the request
+  # and no check that it belongs to the caller) is not written here. "No check
+  # anywhere in the function" is an absence, and Semgrep cannot negate a deep
+  # match; it is reported by scanners/webcheck.py, which reads the whole function.

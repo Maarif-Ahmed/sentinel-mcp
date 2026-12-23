@@ -24,7 +24,7 @@ design history stays readable; contradicted lines carry a pointer here.
 | `rules/semgrep-web.yml` | Template XSS (`|safe`, `<%-`, `autoescape off`), Django `csrf_exempt`/`mark_safe`, framework and Express reflected XSS, `innerHTML` | XSS 4 to 38 of 121 |
 | `scanners/webcheck.py` | Project-level absence checks: no CSRF protection, no authentication on a route. Parses source, executes nothing. | CSRF 0 to 25 of 47, missing authentication 0 to 10 of 34 |
 
-Overall recall 16.5% to 24.1%. Precision against the list is modest (18-50%
+SSRF taint rules and access-control checks were added afterwards: SSRF 0 to 7 of 27, access control 4 to 6 of 57. Overall recall 16.5% to 25.0%. Precision against the list is modest (18-50%
 by rule) and these findings are low confidence by design.
 
 ## Threat-model additions (supplements 07)

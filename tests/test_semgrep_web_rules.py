@@ -74,6 +74,43 @@ FIXTURES: dict[str, str] = {
         "const app = express();\n"
         "app.get('/s', (req, res) => { res.send('<p>' + escapeHtml(req.query.q) + '</p>'); });\n"
     ),
+    "ssrf_bad.py": (
+        "import requests\n"
+        "from flask import request\n"
+        "def v():\n"
+        "    return requests.get(request.args.get('url')).text\n"
+    ),
+    "ssrf_django.py": (
+        "import urllib.request\n"
+        "def v(request):\n"
+        "    return urllib.request.urlopen(request.GET['u']).read()\n"
+    ),
+    "ssrf_fixed_host.py": (
+        "import requests\n"
+        "from flask import request\n"
+        "def v():\n"
+        "    return requests.get('https://api.example.com/', params={'q': request.args.get('q')}).text\n"
+    ),
+    "ssrf_helper.py": (
+        "from urllib.request import urlopen\n"
+        "def download(url):\n"
+        "    with urlopen(url) as r:\n"
+        "        return r.read()\n"
+    ),
+    "ssrf_wtform.py": (
+        "import requests\n"
+        "def v(form):\n"
+        "    url = form.url.data\n"
+        "    return requests.get(url, timeout=2).text\n"
+    ),
+    "ssrf_bad.js": (
+        "const axios = require('axios');\n"
+        "app.get('/p', async (req, res) => { const r = await axios.get(req.query.url); res.send(r.data); });\n"
+    ),
+    "ssrf_literal.js": (
+        "const axios = require('axios');\n"
+        "app.get('/p', async (req, res) => { const r = await axios.get('https://api.example.com/x'); res.json(r.data); });\n"
+    ),
     "innerhtml_bad.js": "function show(el, data) { el.innerHTML = data; }\n",
     "innerhtml_literal.js": "function show(el) { el.innerHTML = '<b>hi</b>'; }\n",
 }
@@ -112,6 +149,11 @@ def hits(scan) -> dict[str, set[str]]:
     ("tornado_xss_bad.py", "xss-framework-response"),
     ("express_xss_bad.js", "reflected-xss"),
     ("innerhtml_bad.js", "innerhtml-dynamic"),
+    ("ssrf_bad.py", "ssrf"),
+    ("ssrf_django.py", "ssrf"),
+    ("ssrf_bad.js", "ssrf"),
+    ("ssrf_helper.py", "ssrf-url-parameter"),
+    ("ssrf_wtform.py", "ssrf"),
 ])
 def test_vulnerable_form_is_flagged(hits, fixture, rule):
     assert rule in hits[fixture], f"{fixture} should trigger {rule}, got {hits[fixture]}"
@@ -120,7 +162,7 @@ def test_vulnerable_form_is_flagged(hits, fixture, rule):
 @pytest.mark.parametrize("fixture", [
     "escaped.html", "escaped.ejs", "include.ejs", "plain_view.py",
     "mark_safe_literal.py", "django_xss_escaped.py", "express_xss_escaped.js",
-    "innerhtml_literal.js",
+    "innerhtml_literal.js", "ssrf_fixed_host.py", "ssrf_literal.js",
 ])
 def test_safe_form_is_not_flagged(hits, fixture):
     assert hits[fixture] == set(), f"{fixture} must be clean, got {hits[fixture]}"

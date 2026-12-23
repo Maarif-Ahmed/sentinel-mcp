@@ -380,7 +380,9 @@ class PatchGenerator:
                     n=3,
                 )
             )
-            return "".join(diff_lines).strip()
+            # Exact, including the trailing newline. Stripping it makes the
+            # last "+" line apply without one and drops the file's own.
+            return "".join(diff_lines)
         except Exception:
             return ""
 

@@ -15,6 +15,7 @@ Command: `trivy fs <path> --format json --exit-code 0 --quiet`
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -87,8 +88,17 @@ class TrivyAdapter(ScannerAdapter):
     def name(self) -> str:
         return "trivy"
 
+    def _executable(self) -> str | None:
+        """Path to Trivy. SENTINEL_TRIVY_BIN wins, so it can be used without
+        being on PATH; otherwise whatever PATH provides."""
+        configured = os.environ.get("SENTINEL_TRIVY_BIN", "").strip()
+        if configured:
+            path = Path(configured).expanduser()
+            return str(path) if path.is_file() else None
+        return shutil.which("trivy")
+
     def is_available(self) -> bool:
-        return shutil.which("trivy") is not None
+        return self._executable() is not None
 
     def run(self, repo_path: Path) -> list[RawFinding]:
         return self._run_target(repo_path, repo_path)
@@ -108,7 +118,7 @@ class TrivyAdapter(ScannerAdapter):
             )
 
         cmd = [
-            "trivy",
+            self._executable() or "trivy",
             "fs",
             str(target),
             "--format", "json",

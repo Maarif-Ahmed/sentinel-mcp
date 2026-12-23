@@ -12,17 +12,21 @@ Known vulnerable packages: flask==0.12.2, requests==2.18.0, pyyaml==3.13, etc.
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 
 import pytest
+
+from sentinel.scanners.trivy import TrivyAdapter
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 # Trivy only recognises files named exactly "requirements.txt"; use a subdirectory
 # so the fixture doesn't interfere with the project's own lockfiles.
 TRIVY_TARGET = FIXTURE_DIR / "trivy_target"
 
-trivy_missing = shutil.which("trivy") is None
+# The adapter's own idea of availability, so SENTINEL_TRIVY_BIN counts. Asking
+# PATH directly skipped these tests on machines where Trivy was installed
+# somewhere else.
+trivy_missing = not TrivyAdapter().is_available()
 
 
 @pytest.mark.skipif(trivy_missing, reason="trivy not installed")

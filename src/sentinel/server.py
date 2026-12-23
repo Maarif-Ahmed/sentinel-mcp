@@ -315,7 +315,22 @@ def propose_fix(finding_id: str, repo_path: str) -> dict:
     # An advisory names the fixed version outright, so there is nothing for a
     # model to infer. Try the deterministic path before spending an LLM call.
     from sentinel.dependency_fix import DependencyRemediator
-    proposal = DependencyRemediator(resolved).generate(ef.finding)
+    remediator = DependencyRemediator(resolved)
+    siblings = _scan_siblings(resolved)
+    proposal = remediator.generate(ef.finding, siblings=siblings)
+
+    if proposal is None and remediator.can_remediate(ef.finding):
+        # A dependency finding is never handed to the language model: the
+        # advisory already says what to change, and a model asked to edit a
+        # manifest can only make something up. The same-major fix is absent
+        # either because it is already in place, or because the advisory is
+        # resolved only by a major upgrade, which is shown for review.
+        proposal = remediator.generate_major_for_review(ef.finding, siblings)
+        if proposal is None:
+            raise ValueError(
+                "This dependency is already pinned at a version that resolves "
+                "the advisory. Run scan_repository again to refresh findings."
+            )
 
     if proposal is None:
         from sentinel.remediation import PatchGenerator
@@ -341,6 +356,7 @@ def apply_fix(
     finding_id: str,
     repo_path: str,
     require_tests: bool = True,
+    allow_major_upgrade: bool = False,
 ) -> dict:
     """
     Apply a deterministic security fix to the repository.
@@ -361,6 +377,9 @@ def apply_fix(
         require_tests: Revert unless the suite passes. Set False only for a
                        repository with no tests, accepting that the change
                        cannot be shown to preserve behaviour.
+        allow_major_upgrade: Permit a fix that crosses a major version. Off by
+                       default: a major version can change an API, and the
+                       project's tests are the only check on that.
 
     Returns:
         outcome: applied | refused_* | rolled_back_* | rollback_failed
@@ -381,17 +400,32 @@ def apply_fix(
     from sentinel.dependency_fix import DependencyRemediator
     from sentinel.testrunner import TestRunner
 
-    proposal = DependencyRemediator(resolved).generate(ef.finding)
+    remediator = DependencyRemediator(resolved)
+    siblings = _scan_siblings(resolved)
+    proposal = remediator.generate(
+        ef.finding, siblings=siblings, allow_major=allow_major_upgrade
+    )
     if proposal is None:
+        needs_major = (
+            not allow_major_upgrade
+            and remediator.generate_major_for_review(ef.finding, siblings) is not None
+        )
         _log("apply_fix", str(resolved), "apply", "refused",
              finding_canonical_id=ef.finding.canonical_id,
-             reason="no deterministic fix")
+             reason="needs major upgrade" if needs_major else "no deterministic fix")
+        detail = (
+            "Resolving this advisory needs a major-version upgrade. Review the "
+            "project's changelog, then call apply_fix again with "
+            "allow_major_upgrade=True. propose_fix shows the exact change."
+            if needs_major else
+            "No deterministic fix exists for this finding, or the dependency is "
+            "already pinned at a version that resolves it. Use propose_fix to "
+            "generate a patch for review; it will not be applied here."
+        )
         return {
             "outcome": ApplyOutcome.REFUSED_REQUIRES_DEVELOPER.value,
-            "detail": (
-                "No deterministic fix exists for this finding. Use propose_fix "
-                "to generate a patch for review; it will not be applied here."
-            ),
+            "detail": detail,
+            "needs_major_upgrade": needs_major,
             "repository_changed": False,
         }
 
@@ -423,6 +457,192 @@ def apply_fix(
             else None
         ),
         "backup_path": result.backup_path,
+    }
+
+
+def _scan_siblings(resolved: Path) -> list:
+    """Findings from the latest scan of this repository."""
+    return [ef.finding for ef in _scan_results.get(str(resolved), [])]
+
+
+@mcp.tool()
+def remediate_dependencies(
+    repo_path: str,
+    require_tests: bool = True,
+    allow_major_upgrades: bool = False,
+) -> dict:
+    """
+    Fix the dependency vulnerabilities in the repository in one pass.
+
+    Dependency findings carry their own remedy: the advisory names the version
+    that resolves them. This groups the findings by package, so one package
+    with seven advisories gets a single bump to the version that satisfies all
+    that can be, never moved backwards. Each package is then applied on its
+    own: the patch is previewed in a temporary tree, written, your test suite
+    is run, and the change is reverted if it fails.
+
+    By default a bump stays within the package's current major version.
+    Advisories that are fixed only on a later major version are not applied;
+    they are listed under blocked_by_major_upgrade so the decision is yours.
+
+    Requires a prior scan_repository call on the same path. Model-written
+    patches are never involved.
+
+    Before anything is changed the suite is run once on the untouched
+    repository. If it is already failing there is no way to tell whether a
+    bump broke it, so nothing is applied.
+
+    Args:
+        repo_path: Absolute path to the repository root.
+        require_tests: Revert a bump unless the suite passes. Set False only
+                       for a repository with no tests, accepting that the
+                       changes cannot be shown to preserve behaviour.
+        allow_major_upgrades: Also apply bumps that cross a major version.
+                       A major version can change an API, and your tests are
+                       the only check on that, so this is opt-in.
+
+    Returns:
+        groups: one entry per package with its outcome
+        applied / reverted / skipped: counts
+        blocked_by_major_upgrade: advisories left for a deliberate decision
+        remaining_advisories: advisories still reported afterwards
+    """
+    resolved = _validate_repo_path(repo_path)
+    # A scan that found nothing leaves an empty list behind; one that never ran
+    # leaves no entry. They are different answers: the first is a clean
+    # repository, the second means the caller skipped a step.
+    if str(resolved) not in _scan_results:
+        raise ValueError(
+            "No scan results for this repository. Run scan_repository first."
+        )
+    findings = _scan_siblings(resolved)
+
+    from sentinel.applier import ApplyOutcome, RemediationApplier
+    from sentinel.dependency_fix import DependencyRemediator
+    from sentinel.testrunner import TestOutcome, TestRunner
+
+    remediator = DependencyRemediator(resolved)
+    groups = remediator.plan(findings, allow_major=allow_major_upgrades)
+    if not groups:
+        return {
+            "groups": [], "applied": 0, "reverted": 0, "skipped": 0,
+            "detail": "No dependency findings with a deterministic fix.",
+            "repository_changed": False,
+        }
+
+    blocked_report = [
+        {
+            "package": g.package,
+            "advisories": g.blocked_ids,
+            "requires": g.blocked_target,
+        }
+        for g in groups if g.blocked
+    ]
+    actionable = [g for g in groups if g.target is not None]
+
+    if not actionable:
+        return {
+            "groups": [], "applied": 0, "reverted": 0, "skipped": 0,
+            "detail": (
+                "Every remaining fix crosses a major version. Review the "
+                "changelogs, then pass allow_major_upgrades=True."
+            ),
+            "blocked_by_major_upgrade": blocked_report,
+            "repository_changed": False,
+        }
+
+    runner = TestRunner(allow_execution=require_tests)
+    if require_tests:
+        baseline = runner.run(resolved)
+        if baseline.outcome is not TestOutcome.PASSED:
+            _log("remediate_dependencies", str(resolved), "baseline", baseline.outcome.value)
+            reason = {
+                TestOutcome.NO_SUITE: (
+                    "No test suite was found, so no change could be shown to "
+                    "preserve behaviour. Pass require_tests=False to accept that."
+                ),
+            }.get(baseline.outcome, (
+                f"The suite is not passing before any change ({baseline.summary}). "
+                "A later failure could not be attributed to a bump, so nothing "
+                "was applied."
+            ))
+            return {
+                "groups": [], "applied": 0, "reverted": 0,
+                "skipped": len(actionable),
+                "detail": reason, "baseline": baseline.outcome.value,
+                "blocked_by_major_upgrade": blocked_report,
+                "repository_changed": False,
+            }
+
+    applier = RemediationApplier(resolved, test_runner=runner)
+    report: list[dict] = []
+    applied = reverted = skipped = 0
+
+    for group in actionable:
+        proposal = remediator.generate(
+            group.representative,
+            siblings=[*group.members, *group.blocked],
+            allow_major=allow_major_upgrades,
+        )
+        entry = {
+            "file": group.file_path,
+            "package": group.package,
+            "target": group.target,
+            "advisories": group.advisory_ids,
+        }
+        if proposal is None:
+            skipped += 1
+            report.append({**entry, "outcome": "skipped",
+                           "detail": "Already pinned at or above the target."})
+            continue
+
+        result = applier.apply(proposal, group.representative, require_tests=require_tests)
+        if result.outcome is ApplyOutcome.APPLIED:
+            applied += 1
+        elif result.outcome in (ApplyOutcome.ROLLED_BACK_TESTS_FAILED,
+                                ApplyOutcome.ROLLED_BACK_ERROR):
+            reverted += 1
+        else:
+            skipped += 1
+        report.append({
+            **entry,
+            "outcome": result.outcome.value,
+            "detail": result.detail,
+            "tests": result.tests.summary if result.tests else None,
+        })
+        _log("remediate_dependencies", str(resolved), "apply", result.outcome.value,
+             package=group.package, target=group.target,
+             advisories=len(group.advisory_ids),
+             repository_changed=result.repository_changed)
+
+    # Post-condition: ask the scanner, rather than assume the bumps worked.
+    remaining: list[str] | None = None
+    if applied:
+        from sentinel.scanners.trivy import TrivyAdapter
+        trivy = TrivyAdapter()
+        if trivy.is_available():
+            try:
+                manifests = sorted({resolved / g.file_path for g in actionable})
+                still = trivy.run_paths(resolved, manifests)
+                # Everything the tool set out to fix, plus what it left alone:
+                # the report is of the manifest's real state, not of intent.
+                wanted = {a for g in groups for a in (*g.advisory_ids, *g.blocked_ids)}
+                remaining = sorted({f.rule_id for f in still} & wanted)
+            except Exception:
+                remaining = None
+
+    return {
+        "groups": report,
+        "applied": applied,
+        "reverted": reverted,
+        "skipped": skipped,
+        "repository_changed": applied > 0,
+        "blocked_by_major_upgrade": blocked_report,
+        "remaining_advisories": remaining,
+        "next_step": (
+            "Run scan_repository again to refresh findings before further fixes."
+            if applied else None
+        ),
     }
 
 

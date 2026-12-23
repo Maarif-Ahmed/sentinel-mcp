@@ -27,8 +27,11 @@ import tempfile
 from enum import Enum
 from pathlib import Path
 
+from sentinel.dependency_fix import coordinates
 from sentinel.normalizer import FindingNormalizer
 from sentinel.scanners.bandit import BanditAdapter
+from sentinel.scanners.semgrep import SemgrepAdapter
+from sentinel.scanners.trivy import TrivyAdapter
 from sentinel.schemas import SecurityFinding, VerificationResult
 
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
@@ -137,15 +140,15 @@ class ProposalValidator:
                 result["detail"] = syntax_message
                 return result
 
-            if finding.scanner == "bandit":
-                outcome, detail = RescanEngine(temp_root).rescan(finding)
-                result["finding_undetected"] = outcome is RescanOutcome.CLEAR
-                result["detail"] = detail
-            else:
-                result["detail"] = (
-                    "Patch applies and syntax is valid; targeted preflight rescan "
-                    f"is not implemented for {finding.scanner}."
-                )
+            outcome, detail = RescanEngine(temp_root).rescan(finding)
+            result["rescan_outcome"] = outcome.value
+            result["detail"] = detail
+            # None means the rescan could not run; it is not a pass. Only a
+            # definite answer sets the field.
+            if outcome is RescanOutcome.CLEAR:
+                result["finding_undetected"] = True
+            elif outcome is RescanOutcome.STILL_PRESENT:
+                result["finding_undetected"] = False
         return result
 
 
@@ -214,6 +217,8 @@ class RescanEngine:
         self._repo_root = repo_root
         self._normalizer = FindingNormalizer(repo_root)
         self._bandit = BanditAdapter()
+        self._semgrep = SemgrepAdapter()
+        self._trivy = TrivyAdapter()
 
     def rescan(self, original_finding: SecurityFinding) -> tuple[RescanOutcome, str]:
         """Rescan and report whether an equivalent finding is still present."""
@@ -221,10 +226,71 @@ class RescanEngine:
 
         if scanner == "bandit":
             return self._rescan_with_bandit(original_finding)
+        if scanner == "semgrep":
+            return self._rescan_with_semgrep(original_finding)
+        if scanner == "trivy":
+            return self._rescan_with_trivy(original_finding)
 
         return RescanOutcome.INCONCLUSIVE, (
             f"Rescan for scanner '{scanner}' is not implemented. "
             "Manual verification required."
+        )
+
+    def _rescan_with_semgrep(
+        self, finding: SecurityFinding
+    ) -> tuple[RescanOutcome, str]:
+        target_file = self._repo_root / finding.file_path
+        if not target_file.is_file():
+            return RescanOutcome.INCONCLUSIVE, (
+                f"File not found: {finding.file_path}. Cannot verify."
+            )
+        if not self._semgrep.is_available():
+            return RescanOutcome.INCONCLUSIVE, "semgrep is not available — rescan skipped"
+        try:
+            raw = self._semgrep.run_paths(self._repo_root, [target_file])
+            normalized = self._normalizer.normalize(raw)
+        except Exception as e:
+            return RescanOutcome.INCONCLUSIVE, f"Rescan failed: {e}"
+
+        if finding.fingerprint in {f.fingerprint for f in normalized}:
+            return RescanOutcome.STILL_PRESENT, (
+                f"An equivalent finding ({finding.rule_id} in {finding.file_path}) "
+                "is still reported after the patch."
+            )
+        return RescanOutcome.CLEAR, (
+            f"No {finding.rule_id} finding remains in {finding.file_path}."
+        )
+
+    def _rescan_with_trivy(
+        self, finding: SecurityFinding
+    ) -> tuple[RescanOutcome, str]:
+        """Did the advisory go away? Matched on the CVE and the package, not on
+        a line number — a manifest finding has none."""
+        target_file = self._repo_root / finding.file_path
+        if not target_file.is_file():
+            return RescanOutcome.INCONCLUSIVE, (
+                f"File not found: {finding.file_path}. Cannot verify."
+            )
+        if not self._trivy.is_available():
+            return RescanOutcome.INCONCLUSIVE, "trivy is not available — rescan skipped"
+        try:
+            raw = self._trivy.run_paths(self._repo_root, [target_file])
+        except Exception as e:
+            return RescanOutcome.INCONCLUSIVE, f"Rescan failed: {e}"
+
+        coords = coordinates(finding)
+        package = coords[0].lower() if coords else None
+        for item in raw:
+            if item.rule_id != finding.rule_id:
+                continue
+            reported = str(item.extra.get("pkg_name", "")).lower()
+            if package is None or reported == package:
+                return RescanOutcome.STILL_PRESENT, (
+                    f"{finding.rule_id} is still reported against "
+                    f"{reported or 'the package'} after the patch."
+                )
+        return RescanOutcome.CLEAR, (
+            f"{finding.rule_id} is no longer reported for {finding.file_path}."
         )
 
     def _rescan_with_bandit(

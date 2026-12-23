@@ -99,6 +99,19 @@ class RemediationApplier:
                 preflight=preflight,
             )
 
+        # A definite "still reported" means the patch does not do its job.
+        # An inconclusive rescan (scanner missing, offline) is left to the
+        # test gate rather than blocking, but a known failure is not.
+        if preflight.get("finding_undetected") is False:
+            return ApplyResult(
+                outcome=ApplyOutcome.REFUSED_PREFLIGHT,
+                detail=(
+                    "Preflight rescan still reports the finding after the patch, "
+                    f"so it was not applied. {preflight.get('detail', '')}"
+                ).strip(),
+                preflight=preflight,
+            )
+
         target = (self._repo_root / finding.file_path).resolve()
         try:
             target.relative_to(self._repo_root)

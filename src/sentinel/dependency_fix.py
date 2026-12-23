@@ -21,6 +21,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from sentinel.schemas import RemediationProposal, SecurityFinding
@@ -77,12 +78,26 @@ def _version_key(version: str) -> tuple[int, ...]:
     return tuple(int(n) for n in re.findall(r"\d+", version)[:4])
 
 
-def select_fixed_version(fixed_field: str, installed: str | None) -> str | None:
+def _major(version: str) -> int | None:
+    key = _version_key(version)
+    return key[0] if key else None
+
+
+def select_fixed_version(
+    fixed_field: str,
+    installed: str | None,
+    *,
+    same_major_only: bool = False,
+) -> str | None:
     """Choose the smallest advisory version that is still an upgrade.
 
     Trivy may name several, as in "2.0.6, 1.26.17". Taking the newest would
     jump urllib3 1.24.1 across a major version when 1.26.17 also resolves the
     advisory; the smallest valid upgrade is the least disruptive fix.
+
+    With *same_major_only*, an advisory whose only fixes are on a later major
+    version has no answer (None). A major upgrade can change an API, and the
+    project's tests are the only check on that, so it is a separate decision.
     """
     candidates = [v.strip() for v in (fixed_field or "").split(",") if v.strip()]
     if not candidates:
@@ -92,9 +107,65 @@ def select_fixed_version(fixed_field: str, installed: str | None) -> str | None:
 
     current = _version_key(installed)
     upgrades = [v for v in candidates if _version_key(v) > current]
+    if same_major_only:
+        upgrades = [v for v in upgrades if _major(v) == _major(installed)]
     if not upgrades:
         return None
     return min(upgrades, key=_version_key)
+
+
+@dataclass
+class RemediationGroup:
+    """All advisories against one package in one manifest, fixed together.
+
+    *members* are the advisories the target resolves. *blocked* are those that
+    can only be resolved by crossing a major version, with the version that
+    would do it in *blocked_target*; they are reported, not applied, unless
+    major upgrades were explicitly allowed.
+    """
+
+    file_path: str
+    package: str
+    target: str | None
+    members: list[SecurityFinding]
+    blocked: list[SecurityFinding] = field(default_factory=list)
+    blocked_target: str | None = None
+
+    @property
+    def representative(self) -> SecurityFinding:
+        return (self.members or self.blocked)[0]
+
+    @property
+    def advisory_ids(self) -> list[str]:
+        return sorted({f.rule_id for f in self.members})
+
+    @property
+    def blocked_ids(self) -> list[str]:
+        return sorted({f.rule_id for f in self.blocked})
+
+
+def _current_requirement_pin(source: str, package: str) -> str | None:
+    wanted = _canonical(package)
+    for line in source.splitlines():
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        match = _REQ_LINE.match(line)
+        if match and _canonical(match.group("name")) == wanted:
+            return match.group("version")
+    return None
+
+
+def _current_package_json_pin(source: str, package: str) -> str | None:
+    try:
+        data = json.loads(source)
+    except json.JSONDecodeError:
+        return None
+    for section in ("dependencies", "devDependencies", "optionalDependencies"):
+        current = (data.get(section) or {}).get(package)
+        if isinstance(current, str):
+            match = _NPM_PREFIX.match(current)
+            return match.group("version") if match else current
+    return None
 
 
 class DependencyRemediator:
@@ -128,13 +199,147 @@ class DependencyRemediator:
 
     # ------------------------------------------------------------------
 
-    def generate(self, finding: SecurityFinding) -> RemediationProposal | None:
-        """Return a version-bump proposal, or None when not applicable."""
+    # ------------------------------------------------------------------
+    # Grouping
+    #
+    # One package routinely carries several advisories with different fixed
+    # versions — urllib3 1.24.1 had seven. Fixing each in turn from its own
+    # recorded installed version is wrong twice over: the second fix computes
+    # its target from a version that is no longer in the file, and can rewrite
+    # 2.6.0 back to 1.26.17, silently re-introducing the CVE the first fix
+    # resolved. So the target is chosen once per package, across all of its
+    # advisories, and a pin is never moved backwards.
+    # ------------------------------------------------------------------
+
+    def plan(
+        self,
+        findings: list[SecurityFinding],
+        *,
+        allow_major: bool = False,
+    ) -> list["RemediationGroup"]:
+        """Group remediable findings by (manifest, package), one fix each.
+
+        Advisories that are only fixed on a later major version are kept apart
+        in the group's *blocked* list unless *allow_major* is set.
+        """
+        grouped: dict[tuple[str, str], list[SecurityFinding]] = {}
+        for finding in findings:
+            if not self.can_remediate(finding):
+                continue
+            package, _installed, _fixed = coordinates(finding)  # type: ignore[misc]
+            key = (finding.file_path, _canonical(package))
+            grouped.setdefault(key, []).append(finding)
+
+        groups: list[RemediationGroup] = []
+        for (file_path, _name), found in sorted(grouped.items()):
+            resolvable, blocked = self._partition(found, allow_major)
+            target = (
+                max((v for _f, v in resolvable), key=_version_key)
+                if resolvable else None
+            )
+            if target is None and not blocked:
+                continue
+
+            blocked_target = None
+            if blocked:
+                needed = [
+                    select_fixed_version(coordinates(f)[2], coordinates(f)[1])  # type: ignore[index]
+                    for f in blocked
+                ]
+                needed = [v for v in needed if v]
+                blocked_target = max(needed, key=_version_key) if needed else None
+
+            groups.append(
+                RemediationGroup(
+                    file_path=file_path,
+                    package=coordinates(found[0])[0],  # type: ignore[index]
+                    target=target,
+                    members=[f for f, _v in resolvable],
+                    blocked=blocked,
+                    blocked_target=blocked_target,
+                )
+            )
+        return groups
+
+    @staticmethod
+    def _partition(
+        findings: list[SecurityFinding], allow_major: bool
+    ) -> tuple[list[tuple[SecurityFinding, str]], list[SecurityFinding]]:
+        """Split findings into those one version can resolve and those that
+        would need a major upgrade, with each resolvable one's smallest fix."""
+        resolvable: list[tuple[SecurityFinding, str]] = []
+        blocked: list[SecurityFinding] = []
+        for finding in findings:
+            coords = coordinates(finding)
+            if coords is None:
+                continue
+            _package, installed, fixed = coords
+            minimum = select_fixed_version(
+                fixed, installed, same_major_only=not allow_major
+            )
+            if minimum is not None:
+                resolvable.append((finding, minimum))
+            else:
+                blocked.append(finding)
+        return resolvable, blocked
+
+    # ------------------------------------------------------------------
+
+    def generate(
+        self,
+        finding: SecurityFinding,
+        siblings: list[SecurityFinding] | None = None,
+        *,
+        allow_major: bool = False,
+    ) -> RemediationProposal | None:
+        """Return a version-bump proposal, or None when not applicable.
+
+        *siblings* are the other findings from the same scan. Any that concern
+        the same package in the same manifest widen the target so one patch
+        resolves all of them. Advisories that only a major upgrade resolves
+        are left out unless *allow_major* is set.
+        """
+        return self._build(finding, siblings, allow_major, "advisory_database")
+
+    def generate_major_for_review(
+        self,
+        finding: SecurityFinding,
+        siblings: list[SecurityFinding] | None = None,
+    ) -> RemediationProposal | None:
+        """The patch that would resolve everything, major upgrade included.
+
+        Tagged so it is never applied without a developer: the content is
+        still determined by the advisory, but a major version can change an
+        API and the target's tests are the only check on that.
+        """
+        return self._build(finding, siblings, True, "advisory_database_major")
+
+    def _build(
+        self,
+        finding: SecurityFinding,
+        siblings: list[SecurityFinding] | None,
+        allow_major: bool,
+        generated_by: str,
+    ) -> RemediationProposal | None:
         if not self.can_remediate(finding):
             return None
 
-        package, installed, fixed = coordinates(finding)  # type: ignore[misc]
-        target = select_fixed_version(fixed, installed)
+        package, _installed, _fixed = coordinates(finding)  # type: ignore[misc]
+        related = [finding]
+        for other in siblings or []:
+            if other is finding or other.file_path != finding.file_path:
+                continue
+            if not self.can_remediate(other):
+                continue
+            other_package = coordinates(other)[0]  # type: ignore[index]
+            if _canonical(other_package) == _canonical(package):
+                related.append(other)
+
+        resolvable, blocked = self._partition(related, allow_major)
+        if not resolvable:
+            return None
+        target = max((v for _f, v in resolvable), key=_version_key)
+
         path = (self._repo_root / finding.file_path).resolve()
         try:
             path.relative_to(self._repo_root)
@@ -144,13 +349,23 @@ class DependencyRemediator:
 
         kind = self._manifest_kind(finding.file_path)
         if kind == "requirements":
+            current = _current_requirement_pin(original, package)
             patched = self._bump_requirements(original, package, target)
         else:
+            current = _current_package_json_pin(original, package)
             patched = self._bump_package_json(original, package, target)
 
+        # The file is the source of truth for what is pinned now, not the
+        # finding's record of what was installed when it was scanned. Never
+        # move a pin backwards or sideways.
+        if current is not None and _version_key(current) >= _version_key(target):
+            return None
         if patched is None or patched == original:
             return None
 
+        # Keep the diff exact. Stripping its trailing newline makes the last
+        # "+" line apply without one, so a patch whose changed line is the
+        # file's final line would silently remove the file's trailing newline.
         diff = "".join(
             difflib.unified_diff(
                 original.splitlines(keepends=True),
@@ -159,19 +374,35 @@ class DependencyRemediator:
                 tofile=f"b/{finding.file_path}",
                 n=3,
             )
-        ).strip()
-        if not diff:
+        )
+        if not diff.strip():
             return None
 
+        ids = sorted({f.rule_id for f, _v in resolvable})
+        shown = ", ".join(ids[:4]) + (f" and {len(ids) - 4} more" if len(ids) > 4 else "")
+        rationale = (
+            f"{package} {current or 'pinned'} is affected by {shown}. "
+            f"{target} is the lowest version that resolves "
+            f"{'all ' if len(ids) > 1 else ''}{len(ids)} "
+            f"advisor{'ies' if len(ids) > 1 else 'y'}; this is a version "
+            f"bump with no inferred content."
+        )
+        if blocked:
+            left = sorted({f.rule_id for f in blocked})
+            rationale += (
+                f" {len(left)} further advisor{'ies are' if len(left) > 1 else 'y is'} "
+                "fixed only on a later major version and left for review."
+            )
+        if current is not None and _major(target) != _major(current):
+            rationale += (
+                f" NOTE: this crosses a major version ({current} to {target}); "
+                "check the project's changelog before relying on its tests alone."
+            )
         return RemediationProposal(
             finding_id=finding.id,
             patch_diff=diff,
-            rationale=(
-                f"{package} {installed} is affected by {finding.rule_id}. "
-                f"The advisory names {target} as fixed; this is a version bump "
-                f"with no inferred content."
-            ),
-            generated_by="advisory_database",
+            rationale=rationale,
+            generated_by=generated_by,
             confidence_score=1.0,
         )
 

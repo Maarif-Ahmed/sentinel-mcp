@@ -1,4 +1,4 @@
-"""Optional Semgrep adapter for focused JavaScript/TypeScript SAST."""
+"""Optional Semgrep adapter: bundled JavaScript/TypeScript and Python rule sets."""
 
 from __future__ import annotations
 
@@ -16,8 +16,9 @@ from sentinel.scanners.base import (
 from sentinel.schemas import RawFinding
 
 _SEVERITY = {"ERROR": "high", "WARNING": "medium", "INFO": "low"}
-_SOURCE_EXTENSIONS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}
-_DEFAULT_RULES = Path(__file__).parent.parent / "rules" / "semgrep.yml"
+_SOURCE_EXTENSIONS = {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py"}
+_RULES_DIR = Path(__file__).parent.parent / "rules"
+_DEFAULT_RULES = [_RULES_DIR / "semgrep.yml", _RULES_DIR / "semgrep-python.yml"]
 
 
 class SemgrepAdapter(ScannerAdapter):
@@ -32,12 +33,25 @@ class SemgrepAdapter(ScannerAdapter):
             return str(path) if path.is_file() else None
         return shutil.which("semgrep")
 
-    def _rules_path(self) -> Path:
+    def _rules_paths(self) -> list[Path]:
+        """Rule files to load. SENTINEL_SEMGREP_RULES may name several,
+        separated by the platform path separator."""
         configured = os.environ.get("SENTINEL_SEMGREP_RULES", "").strip()
-        return Path(configured).expanduser().resolve() if configured else _DEFAULT_RULES
+        if not configured:
+            return list(_DEFAULT_RULES)
+        return [
+            Path(part).expanduser().resolve()
+            for part in configured.split(os.pathsep)
+            if part.strip()
+        ]
 
     def is_available(self) -> bool:
-        return self._executable() is not None and self._rules_path().is_file()
+        rules = self._rules_paths()
+        return (
+            self._executable() is not None
+            and bool(rules)
+            and all(path.is_file() for path in rules)
+        )
 
     def run(self, repo_path: Path) -> list[RawFinding]:
         return self._run(repo_path, [repo_path])
@@ -58,18 +72,23 @@ class SemgrepAdapter(ScannerAdapter):
                 "Install it in isolation with: uv tool install semgrep "
                 "(or pipx install semgrep)"
             )
-        rules = self._rules_path()
-        if not rules.is_file():
+        rules = self._rules_paths()
+        missing = [str(path) for path in rules if not path.is_file()]
+        if missing or not rules:
             raise ScannerNotAvailableError(
-                f"Semgrep rules file not found: {rules}. "
+                f"Semgrep rules file not found: {', '.join(missing) or '(none configured)'}. "
                 "Check SENTINEL_SEMGREP_RULES."
             )
+        config_args: list[str] = []
+        for path in rules:
+            config_args += ["--config", str(path)]
         cmd = [
-            exe, "scan", "--config", str(rules), "--json", "--metrics", "off",
+            exe, "scan", *config_args, "--json", "--metrics", "off",
             "--disable-version-check", "--no-rewrite-rule-ids",
             "--jobs", "2", "--max-target-bytes", "1000000",
             "--exclude", "node_modules", "--exclude", "dist", "--exclude", "build",
             "--exclude", ".venv", "--exclude", "venv", "--exclude", "coverage",
+            "--exclude", "__pycache__",
             *(str(p) for p in targets),
         ]
         try:
@@ -92,6 +111,7 @@ class SemgrepAdapter(ScannerAdapter):
 
         errors = data.get("errors", []) or []
         if errors:
+            # A scan that skipped files must not read as a clean one.
             detail = "; ".join(
                 str(error.get("message") or error.get("type") or error)[:200]
                 for error in errors[:3]
@@ -125,7 +145,7 @@ class SemgrepAdapter(ScannerAdapter):
                 severity=_SEVERITY.get(str(extra.get("severity", "WARNING")).upper(), "medium"),
                 confidence=confidence if confidence in {"low", "medium", "high"}
                 else "medium",
-                message=extra.get("message", "Potential JavaScript security issue"),
+                message=extra.get("message", "Potential security issue"),
                 cwe_id=cwe,
                 extra={
                     "technology": metadata.get("technology", []),

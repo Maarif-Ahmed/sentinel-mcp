@@ -19,6 +19,14 @@ Feature vector (13 dimensions):
   10 has_auth_middleware — 1 if any middleware name matches an auth hint
   11 middleware_count    — number of middleware names on the route
   12 exposure_score      — 1.0 if route with no auth hint; 0.5 if route with auth hint; 0.0 if no route
+  13 corroboration_count — number of OTHER scanners that independently reported the same finding
+
+corroboration_count is the one feature here that does not depend on how a
+dataset was built. Every other feature is a property of the finding's rule or
+CWE, whose relationship to "real vulnerability" differs between a generated
+benchmark and real applications (the source-held-out test in
+benchmarks/generalisation.py shows it reversing). Two different analysers
+agreeing is evidence about the code itself.
 """
 
 from __future__ import annotations
@@ -45,6 +53,7 @@ FEATURE_NAMES = [
     "has_auth_middleware",
     "middleware_count",
     "exposure_score",
+    "corroboration_count",
 ]
 
 
@@ -95,4 +104,5 @@ def extract(
         has_auth_mw,
         mw_count,
         exposure_score,
+        float(len(getattr(finding, "corroborated_by", None) or [])),
     ]

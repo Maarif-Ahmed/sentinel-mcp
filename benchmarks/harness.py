@@ -144,7 +144,15 @@ def run(repo: Path, out_dir: Path, scanner_names: list[str]) -> Path:
             fi = ef.finding
             ri = ef.risk
             ct = ef.context
-            carried = existing.get((fi.canonical_id, fi.rule_id), {})
+            # A label follows the finding even when a later scan merges it
+            # into another scanner's report of the same bug.
+            carried = existing.get((fi.canonical_id, fi.rule_id))
+            if carried is None:
+                for absorbed in fi.merged_from:
+                    carried = existing.get((absorbed["canonical_id"], absorbed["rule_id"]))
+                    if carried:
+                        break
+            carried = carried or {}
             row = {
                 "canonical_id":     fi.canonical_id,
                 "scanner":          fi.scanner,

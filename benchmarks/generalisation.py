@@ -44,10 +44,36 @@ from benchmarks.evaluate import (  # noqa: E402
 from sentinel.ml.features import FEATURE_NAMES  # noqa: E402
 
 
-def split_by_source(records: list[dict], synthetic: str):
+def split_by_source(
+    records: list[dict], synthetic: str, test_sources: list[str] | None = None
+):
     train = [r for r in records if r.get("source_app") == synthetic]
-    test = [r for r in records if r.get("source_app") != synthetic]
+    test = [
+        r for r in records
+        if r.get("source_app") != synthetic
+        and (not test_sources or r.get("source_app") in test_sources)
+    ]
     return train, test
+
+
+def corroboration_scores(records: list[dict], scan_index: dict) -> np.ndarray:
+    """Score by how many scanners agreed, severity breaking ties.
+
+    A baseline with no training at all: if it matches or beats the learned
+    models off the benchmark, the learned models added nothing transferable.
+    """
+    from sentinel.ranker import _SEVERITY_SCORE
+
+    scores = []
+    for r in records:
+        row = (
+            scan_index.get(f"{r['canonical_id']}|{r.get('rule_id', '')}")
+            or scan_index.get(r["canonical_id"], {})
+        )
+        finding = row.get("finding", {})
+        agreed = len(finding.get("corroborated_by", []) or [])
+        scores.append(agreed + _SEVERITY_SCORE.get(r["severity"], 0) / 10.0)
+    return np.array(scores, dtype=float)
 
 
 def describe(name: str, records: list[dict]) -> None:
@@ -81,13 +107,19 @@ def main() -> None:
         "--gt", default=str(_ROOT / "results" / "combined_ground_truth.json")
     )
     parser.add_argument("--synthetic", default="owasp-benchmark")
+    parser.add_argument(
+        "--test-sources", nargs="+", default=None,
+        help="Restrict the real-application side to these sources, e.g. "
+             "flask-vulnerable fastapi-vulnerable (the Python targets, the only "
+             "ones where two scanners overlap).",
+    )
     args = parser.parse_args()
 
     records = [
         r for r in json.loads(Path(args.gt).read_text(encoding="utf-8"))
         if r["consensus_label"] in ("tp", "fp")
     ]
-    synthetic, real = split_by_source(records, args.synthetic)
+    synthetic, real = split_by_source(records, args.synthetic, args.test_sources)
     if not synthetic or not real:
         print("[ERROR] one side of the split is empty", file=sys.stderr)
         sys.exit(1)
@@ -108,6 +140,11 @@ def main() -> None:
     print("  TRAIN synthetic  ->  TEST real applications")
     print(f"     {'severity-only':<22} AUC={auc_roc(severity_only_scores(real), y_real):.4f}"
           f"   P@5={precision_at_k(severity_only_scores(real), y_real, 5, tiebreak=ids_real):.3f}")
+    corro_real = corroboration_scores(real, scan_index)
+    n_corro = int(np.sum(corro_real >= 1.0))
+    print(f"     {'corroboration only':<22} AUC={auc_roc(corro_real, y_real):.4f}"
+          f"   P@5={precision_at_k(corro_real, y_real, 5, tiebreak=ids_real):.3f}"
+          f"   ({n_corro} of {len(real)} rows are corroborated)")
     evaluate_transfer("LR", train_lr, x_syn, y_syn, x_real, y_real, ids_real)
     evaluate_transfer("RF", train_rf, x_syn, y_syn, x_real, y_real, ids_real)
     print()

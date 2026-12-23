@@ -97,12 +97,14 @@ class FindingNormalizer:
 
             primary = max(sorted(scanners), key=_best_confidence)
             others = sorted(scanners - {primary})
+            absorbed = [_descriptor(f) for f in group if f.scanner != primary]
             for finding in group:
                 if finding.scanner == primary:
                     finding.corroborated_by = others
+                    finding.merged_from = [*finding.merged_from, *absorbed]
                     out.append(finding)
 
-        return _sort_findings(out)
+        return _sort_findings(_merge_nearby_across_scanners(out))
 
     def _to_security_finding(self, raw: RawFinding) -> SecurityFinding | None:
         posix_path = self._to_posix_relative(raw.file_path)
@@ -184,6 +186,72 @@ class FindingNormalizer:
             return "\n".join(numbered)
         except Exception:
             return None
+
+
+# ---------------------------------------------------------------------------
+# Cross-scanner proximity merge
+# ---------------------------------------------------------------------------
+
+# Two tools describe one bug at different lines: a pattern scanner reports a
+# SQL injection where the query string is built, a taint scanner where it is
+# executed. Keyed on the exact line they are two findings; they are one.
+_PROXIMITY_WINDOW = 3
+
+
+def _merge_nearby_across_scanners(findings: list[SecurityFinding]) -> list[SecurityFinding]:
+    """Merge findings from DIFFERENT scanners that share a file and CWE and sit
+    within a few lines of each other, recording the agreement.
+
+    Findings from the same scanner are never merged here: two rules from one
+    tool near each other are two distinct observations, not one seen twice.
+    Findings with no CWE are left alone, since without one there is nothing to
+    say they describe the same weakness.
+    """
+    ordered = sorted(
+        findings, key=lambda f: (f.file_path, f.cwe_id or "", f.line_start)
+    )
+    merged: list[SecurityFinding] = []
+    for finding in ordered:
+        target = None
+        if finding.cwe_id:
+            for kept in reversed(merged):
+                if kept.file_path != finding.file_path or kept.cwe_id != finding.cwe_id:
+                    break
+                if finding.line_start - kept.line_start > _PROXIMITY_WINDOW:
+                    break
+                involved = {kept.scanner, *kept.corroborated_by}
+                if finding.scanner not in involved:
+                    target = kept
+                    break
+        if target is None:
+            merged.append(finding)
+            continue
+
+        # Keep the higher-confidence report; on a tie, the earlier line.
+        if _CONFIDENCE_RANK.get(finding.confidence, 0) > _CONFIDENCE_RANK.get(
+            target.confidence, 0
+        ):
+            winner, loser = finding, target
+            merged[merged.index(target)] = finding
+        else:
+            winner, loser = target, finding
+        winner.corroborated_by = sorted(
+            ({loser.scanner, *loser.corroborated_by, *winner.corroborated_by})
+            - {winner.scanner}
+        )
+        winner.merged_from = [
+            *winner.merged_from, _descriptor(loser), *loser.merged_from
+        ]
+    return merged
+
+
+def _descriptor(finding: SecurityFinding) -> dict:
+    return {
+        "scanner": finding.scanner,
+        "rule_id": finding.rule_id,
+        "canonical_id": finding.canonical_id,
+        "line_start": finding.line_start,
+    }
 
 
 # ---------------------------------------------------------------------------

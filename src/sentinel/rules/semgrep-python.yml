@@ -1,0 +1,685 @@
+# Container propagators were evaluated and left out.
+#
+# Semgrep's open-source taint engine treats a dict, list or ConfigParser as a
+# single tainted object. Adding propagators for `.set(...)`, `.append(...)`,
+# `.extend(...)`, `.insert(...)` and `.update(...)` raised recall but raised
+# false alarms faster. On the OWASP Benchmark for Python (combined with Bandit,
+# TPR - FPR, higher is better):
+#
+#     neither        TPR 77.2%  FPR 28.8%  score 48.4   <- shipped, plus path sinks
+#     sinks only     TPR 79.2%  FPR 31.6%  score 47.6
+#     propagators    TPR 82.5%  FPR 35.6%  score 46.9
+#     both           TPR 85.4%  FPR 40.5%  score 44.9
+#
+# The engine also clears a container's taint when a later key is assigned a
+# clean value, so `m["b"] = request_value; m["c"] = "x"; use(m["b"])` is
+# missed while `m["a"] = "x"; m["b"] = request_value; use(m["a"])` is flagged.
+# There is no key sensitivity to model around that.
+
+rules:
+  # ---------------------------------------------------------------------------
+  # Taint rules for Flask request data. These are written against Flask's own
+  # API, not against any benchmark: sources are the documented attacker-controlled
+  # parts of a request, sinks are the calls that make each class of weakness.
+  #
+  # Taint analysis here is intra-procedural. Data that crosses a function or
+  # module boundary is not followed, so these rules under-report on code that
+  # passes request data through helpers.
+  # ---------------------------------------------------------------------------
+
+  - id: sentinel.python.path-traversal
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data reaches a filesystem path without being reduced to a bare file name.
+    metadata:
+      category: security
+      cwe: [CWE-22]
+      confidence: high
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: open($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: codecs.open($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: io.open($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: send_file($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: flask.send_file($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.remove($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.unlink($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.listdir($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: shutil.rmtree($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.path.exists($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.path.isfile($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.path.isdir($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.path.getsize($P)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern: os.stat($P, ...)
+          - focus-metavariable: $P
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  import pathlib
+                  ...
+              - pattern-inside: |
+                  from pathlib import $NAME
+                  ...
+          - pattern: $BASE / $P
+          - focus-metavariable: $P
+    pattern-sanitizers:
+      - pattern: os.path.basename(...)
+      - pattern: secure_filename(...)
+      - pattern: werkzeug.utils.secure_filename(...)
+
+  - id: sentinel.python.cross-site-scripting
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is written into an HTML response without escaping.
+    metadata:
+      category: security
+      cwe: [CWE-79]
+      confidence: medium
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      # A returned value is HTML only when a Flask view returns a string.
+      # A dict or list is serialised as JSON, and FastAPI handlers (declared
+      # with .get/.post rather than .route) serialise their return value too,
+      # so neither is an HTML context.
+      - patterns:
+          - pattern-inside: |
+              @$APP.route(...)
+              def $F(...):
+                ...
+          - pattern: return $X
+          - pattern-not: return {...}
+          - pattern-not: return [...]
+          - pattern-not: return send_file(...)
+          - pattern-not: return flask.send_file(...)
+          - pattern-not: return send_from_directory(...)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: make_response($X, ...)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: flask.make_response($X, ...)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: render_template_string($X, ...)
+          - focus-metavariable: $X
+      - patterns:
+          - pattern: Markup($X)
+          - focus-metavariable: $X
+    pattern-sanitizers:
+      - pattern: html.escape(...)
+      - pattern: escape(...)
+      - pattern: flask.escape(...)
+      - pattern: markupsafe.escape(...)
+      - pattern: bleach.clean(...)
+      - pattern: cgi.escape(...)
+      - pattern: jsonify(...)
+      - pattern: flask.jsonify(...)
+      - pattern: redirect(...)
+      - pattern: flask.redirect(...)
+      - pattern: render_template(...)
+      - pattern: flask.render_template(...)
+      - pattern: url_for(...)
+      - pattern: flask.url_for(...)
+
+  - id: sentinel.python.xpath-injection
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is interpolated into an XPath expression.
+    metadata:
+      category: security
+      cwe: [CWE-643]
+      confidence: high
+      technology: [python, xml]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: lxml.etree.XPath($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: etree.XPath($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: $T.xpath($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: elementpath.select($R, $Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: elementpath.iter_select($R, $Q, ...)
+          - focus-metavariable: $Q
+
+  - id: sentinel.python.ldap-injection
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is interpolated into an LDAP search filter.
+    metadata:
+      category: security
+      cwe: [CWE-90]
+      confidence: high
+      technology: [python, ldap]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      # ldap3. `.search` is far too common a method name to match on its own
+      # (re.search would match), so it is only a sink where ldap3 is imported.
+      - patterns:
+          - pattern-inside: |
+              import ldap3
+              ...
+          - pattern: $C.search($B, $F, ...)
+          - pattern-not: re.search(...)
+          - focus-metavariable: $F
+      # python-ldap: the filter is the third argument.
+      - patterns:
+          - pattern: $C.search_s($B, $S, $F, ...)
+          - focus-metavariable: $F
+      - patterns:
+          - pattern: $C.search_st($B, $S, $F, ...)
+          - focus-metavariable: $F
+      - patterns:
+          - pattern: $C.search_ext_s($B, $S, $F, ...)
+          - focus-metavariable: $F
+    pattern-sanitizers:
+      - pattern: ldap3.utils.conv.escape_filter_chars(...)
+      - pattern: escape_filter_chars(...)
+      - pattern: ldap.filter.escape_filter_chars(...)
+
+  - id: sentinel.python.open-redirect
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: Request data selects the target of a redirect.
+    metadata:
+      category: security
+      cwe: [CWE-601]
+      confidence: medium
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: redirect($U, ...)
+          - focus-metavariable: $U
+      - patterns:
+          - pattern: flask.redirect($U, ...)
+          - focus-metavariable: $U
+    pattern-sanitizers:
+      - pattern: url_for(...)
+      - pattern: flask.url_for(...)
+
+  - id: sentinel.python.trust-boundary-violation
+    mode: taint
+    languages: [python]
+    severity: WARNING
+    message: Request data is stored in the server-side session, mixing trusted and untrusted state.
+    metadata:
+      category: security
+      cwe: [CWE-501]
+      confidence: medium
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: session[$K] = $V
+          - focus-metavariable: $K
+      - patterns:
+          - pattern: session[$K] = $V
+          - focus-metavariable: $V
+      - patterns:
+          - pattern: flask.session[$K] = $V
+          - focus-metavariable: $K
+      - patterns:
+          - pattern: flask.session[$K] = $V
+          - focus-metavariable: $V
+
+  - id: sentinel.python.sql-injection
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is built into a SQL statement instead of being passed as a parameter.
+    metadata:
+      category: security
+      cwe: [CWE-89]
+      confidence: high
+      technology: [flask, python, sql]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: $C.execute($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: $C.executemany($Q, ...)
+          - focus-metavariable: $Q
+      - patterns:
+          - pattern: $C.executescript($Q)
+          - focus-metavariable: $Q
+
+  - id: sentinel.python.command-injection
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data reaches an operating-system command.
+    metadata:
+      category: security
+      cwe: [CWE-78]
+      confidence: high
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: os.system($C)
+          - focus-metavariable: $C
+      - patterns:
+          - pattern: os.popen($C, ...)
+          - focus-metavariable: $C
+      - patterns:
+          - pattern: subprocess.$F($C, ..., shell=True, ...)
+          - focus-metavariable: $C
+
+  - id: sentinel.python.code-injection
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is evaluated as Python code.
+    metadata:
+      category: security
+      cwe: [CWE-94]
+      confidence: high
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: eval($C, ...)
+          - focus-metavariable: $C
+      - patterns:
+          - pattern: exec($C, ...)
+          - focus-metavariable: $C
+
+  - id: sentinel.python.unsafe-deserialization
+    mode: taint
+    languages: [python]
+    severity: ERROR
+    message: Request data is deserialized with a loader that can construct arbitrary objects.
+    metadata:
+      category: security
+      cwe: [CWE-502]
+      confidence: high
+      technology: [flask, python]
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(args|form|values|cookies|headers|json|data|files|view_args)$
+      - pattern: request.get_json(...)
+      - pattern: flask.request.get_json(...)
+      - pattern: request.get_data(...)
+      - pattern: request
+      - pattern: flask.request
+      # Handler parameters. FastAPI delivers query and body data as arguments,
+      # and Flask delivers URL variables the same way.
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$R.$M(...)
+                  def $F(..., $X, ...):
+                    ...
+              - pattern-inside: |
+                  @$R.$M(...)
+                  async def $F(..., $X, ...):
+                    ...
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(route|get|post|put|delete|patch)$
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern: pickle.loads($D, ...)
+          - focus-metavariable: $D
+      - patterns:
+          - pattern: pickle.load($D, ...)
+          - focus-metavariable: $D
+      - patterns:
+          - pattern: marshal.loads($D)
+          - focus-metavariable: $D
+      - patterns:
+          - pattern: jsonpickle.decode($D, ...)
+          - focus-metavariable: $D
+      - patterns:
+          - pattern: yaml.load($D, ...)
+          - pattern-not: yaml.load($D, Loader=yaml.SafeLoader)
+          - pattern-not: yaml.load($D, Loader=yaml.CSafeLoader)
+          - pattern-not: yaml.load($D, Loader=SafeLoader)
+          - focus-metavariable: $D
+
+  # ---------------------------------------------------------------------------
+  # Pattern rules. These need no data flow.
+  # ---------------------------------------------------------------------------
+
+  - id: sentinel.python.cookie-without-secure-flag
+    languages: [python]
+    severity: WARNING
+    message: A cookie is set without the Secure flag, so it can be sent over plain HTTP.
+    metadata:
+      category: security
+      cwe: [CWE-614]
+      confidence: high
+      technology: [flask, python]
+    patterns:
+      - pattern: $R.set_cookie(...)
+      - pattern-not: $R.set_cookie(..., secure=True, ...)
+
+  - id: sentinel.python.cookie-without-httponly-flag
+    languages: [python]
+    severity: WARNING
+    message: A cookie is set without the HttpOnly flag, so page scripts can read it.
+    metadata:
+      category: security
+      cwe: [CWE-1004]
+      confidence: high
+      technology: [flask, python]
+    patterns:
+      - pattern: $R.set_cookie(...)
+      - pattern-not: $R.set_cookie(..., httponly=True, ...)
+
+  - id: sentinel.python.weak-random
+    languages: [python]
+    severity: WARNING
+    message: >-
+      The random module is a deterministic generator and is not suitable for
+      tokens, keys or session identifiers; use the secrets module for those.
+    metadata:
+      category: security
+      cwe: [CWE-330]
+      confidence: medium
+      technology: [python]
+    patterns:
+      - pattern: random.$F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(random|randint|randrange|choice|choices|sample|shuffle|uniform|gauss|normalvariate|lognormvariate|expovariate|vonmisesvariate|gammavariate|betavariate|paretovariate|weibullvariate|triangular|getrandbits|randbytes)$

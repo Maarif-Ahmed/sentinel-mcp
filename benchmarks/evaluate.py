@@ -99,6 +99,15 @@ def load_scan_index(path: Path) -> dict[str, dict]:
         cid = finding.get("canonical_id")
         if cid:
             index[cid] = row
+            # Exact key: several rules (Trivy CVEs on one manifest line) share
+            # a canonical id, and each carries its own severity and CWE.
+            index[f"{cid}|{finding.get('rule_id', '')}"] = row
+        # A report that was folded into another scanner's finding is found
+        # through the finding that absorbed it, so its label can still pick up
+        # the merged context and the agreement between scanners.
+        for absorbed in finding.get("merged_from", []) or []:
+            key = f"{absorbed.get('canonical_id')}|{absorbed.get('rule_id', '')}"
+            index.setdefault(key, row)
     return index
 
 
@@ -113,7 +122,10 @@ def _gt_to_mock_objects(records: list[dict], scan_index: dict[str, dict] | None 
     findings, contexts = [], []
 
     for r in records:
-        scanned = scan_index.get(r["canonical_id"], {})
+        scanned = (
+            scan_index.get(f"{r['canonical_id']}|{r.get('rule_id', '')}")
+            or scan_index.get(r["canonical_id"], {})
+        )
         sf = scanned.get("finding", {})
         sc = scanned.get("context", {})
 
@@ -378,7 +390,11 @@ def report(
     n = len(records)
     n_tp = sum(1 for r in records if r["consensus_label"] == "tp")
     n_fp = n - n_tp
-    base_rate = n_tp / n if n else float("nan")
+    # Majority class, whichever it is. Dividing the true positives by n only
+    # equals this while true positives are the larger class; once false
+    # positives dominate it reports the minority share instead.
+    base_rate = max(n_tp, n_fp) / n if n else float("nan")
+    minority = min(n_tp, n_fp)
 
     scan_index = load_scan_indexes(scan_paths or [_DEFAULT_SCAN])
     ids = [r["canonical_id"] for r in records]
@@ -400,8 +416,9 @@ def report(
     print("Dataset validity")
     print("─" * 65)
     print(f"  Majority-class base rate     : {base_rate:.3f}")
-    if base_rate >= 0.9 or n_fp < 5:
-        print(f"  [WARN] With {n_fp} negative(s), Precision@K has almost no")
+    print(f"  Classes                      : tp={n_tp}  fp={n_fp}")
+    if base_rate >= 0.9 or minority < 5:
+        print(f"  [WARN] With {minority} minority-class sample(s), Precision@K has almost no")
         print(f"         headroom above the {base_rate:.0%} base rate and AUC is")
         print(f"         determined by a handful of points. Treat the ranker")
         print(f"         comparison below as indicative only, not as evidence.")

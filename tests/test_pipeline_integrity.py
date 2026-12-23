@@ -369,6 +369,84 @@ class TestDistinctRulesAtOneLineSurvive:
         assert findings[0].confidence == "high"
 
 
+class TestOneBugReportedAtTwoLines:
+    """A pattern scanner reports a SQL injection where the query is built and a
+    taint scanner where it executes. Keyed on the exact line that is two
+    findings, but it is one bug."""
+
+    @staticmethod
+    def _raw(tmp_path, scanner, rule, line, cwe="CWE-89", confidence="high"):
+        (tmp_path / "a.py").write_text("x = 1\n" * 40, encoding="utf-8")
+        return RawFinding(
+            scanner=scanner, rule_id=rule, file_path=str(tmp_path / "a.py"),
+            line_start=line, line_end=line, severity="high", confidence=confidence,
+            message="m", cwe_id=cwe,
+        )
+
+    def test_adjacent_lines_from_two_scanners_merge(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B608", 27, confidence="medium"),
+            self._raw(tmp_path, "semgrep", "sql", 28, confidence="high"),
+        ])
+        assert len(found) == 1
+        assert found[0].scanner == "semgrep"  # higher confidence wins
+        assert found[0].corroborated_by == ["bandit"]
+
+    def test_what_was_absorbed_is_recorded(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B608", 27, confidence="medium"),
+            self._raw(tmp_path, "semgrep", "sql", 28, confidence="high"),
+        ])
+        (merged,) = found
+        assert [(m["scanner"], m["rule_id"], m["line_start"]) for m in merged.merged_from] == [
+            ("bandit", "B608", 27)
+        ]
+        assert merged.merged_from[0]["canonical_id"]
+
+    def test_exact_location_duplicates_record_the_absorbed_report_too(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B608", 27, confidence="medium"),
+            self._raw(tmp_path, "semgrep", "sql", 27, confidence="high"),
+        ])
+        (merged,) = found
+        assert {m["scanner"] for m in merged.merged_from} == {"bandit"}
+
+    def test_tie_keeps_the_earlier_line(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "semgrep", "sql", 28),
+            self._raw(tmp_path, "bandit", "B608", 27),
+        ])
+        assert len(found) == 1 and found[0].line_start == 27
+
+    def test_far_apart_findings_stay_separate(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B608", 5),
+            self._raw(tmp_path, "semgrep", "sql", 30),
+        ])
+        assert len(found) == 2
+
+    def test_same_scanner_is_never_merged(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B602", 10),
+            self._raw(tmp_path, "bandit", "B607", 11),
+        ])
+        assert len(found) == 2
+
+    def test_different_weakness_nearby_stays_separate(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B608", 10, cwe="CWE-89"),
+            self._raw(tmp_path, "semgrep", "cmd", 11, cwe="CWE-78"),
+        ])
+        assert len(found) == 2
+
+    def test_findings_without_a_cwe_are_not_merged(self, tmp_path):
+        found = FindingNormalizer(tmp_path).normalize([
+            self._raw(tmp_path, "bandit", "B1", 10, cwe=None),
+            self._raw(tmp_path, "semgrep", "s1", 11, cwe=None),
+        ])
+        assert len(found) == 2
+
+
 class TestRankerScalesAreComparable:
     def test_maxed_finding_scores_one_regardless_of_scanner(self):
         ranker = RuleBasedRanker()

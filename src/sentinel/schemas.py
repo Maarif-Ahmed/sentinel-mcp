@@ -65,6 +65,10 @@ class SecurityFinding(BaseModel):
     # Independent agreement is a true-positive signal, so it is kept rather
     # than discarded when duplicates are merged.
     corroborated_by: list[str] = Field(default_factory=list)
+    # The reports that were folded into this one: scanner, rule, canonical id
+    # and line of each. Merging is lossy by design, so without this a label or
+    # an audit entry attached to an absorbed report has nothing to follow.
+    merged_from: list[dict] = Field(default_factory=list)
 
     # Dependency coordinates, present only for advisory-database findings.
     # These make the fix deterministic — the advisory names the version that

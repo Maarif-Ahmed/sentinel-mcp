@@ -20,3 +20,4 @@ owasp-benchmark/
 # Scratch rescans and anything merged from the sets above.
 *-sast2/
 combined_ground_truth.json
+realvuln/

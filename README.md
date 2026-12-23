@@ -34,17 +34,24 @@ sentinel ping     # must return {"status": "ok"} before proceeding
 pytest tests/ -v
 ```
 
-For JavaScript/TypeScript SAST, install Semgrep as an isolated tool so its
-Python dependencies do not conflict with MCP 2.x:
+For Python and JavaScript/TypeScript SAST beyond Bandit, install Semgrep as an
+isolated tool so its Python dependencies do not conflict with MCP 2.x:
 
 ```powershell
 uv tool install semgrep
 semgrep --version
 ```
 
-Sentinel uses its bundled, offline rule file and disables Semgrep metrics and
-version checks. `SENTINEL_SEMGREP_BIN` can point to a specific executable and
-`SENTINEL_SEMGREP_RULES` can select an alternative local rules file.
+Sentinel uses its bundled, offline rule files (`rules/semgrep.yml` for
+JavaScript, `rules/semgrep-python.yml` for Flask/FastAPI) and disables Semgrep
+metrics and version checks. `SENTINEL_SEMGREP_BIN` can point to a specific
+executable; `SENTINEL_SEMGREP_RULES` replaces the rule files (several may be
+listed, separated by `os.pathsep`).
+
+Trivy does not need to be on `PATH`: set `SENTINEL_TRIVY_BIN` to the executable.
+Download it from the official release page and verify the published SHA-256
+before use. Remediation tests that need Trivy run against the real binary and
+are skipped if it is absent.
 
 ### Register with Claude Code
 
@@ -62,7 +69,8 @@ Then restart Claude Code. Sentinel's tools load automatically when you ask Claud
 | `sentinel.scan_repository` | ✅ Ready | Scan with Bandit, Trivy, and optional Semgrep; returns context and risk scores |
 | `sentinel.explain_finding` | ✅ Ready | LLM-generated explanation for a finding |
 | `sentinel.propose_fix` | ✅ Ready | Unified diff patch proposal for review |
-| `sentinel.apply_fix` | ✅ Ready | Applies a deterministic fix, gated on tests, with rollback — the only tool that writes |
+| `sentinel.apply_fix` | ✅ Ready | Applies one deterministic fix, gated on tests, with rollback |
+| `sentinel.remediate_dependencies` | ✅ Ready | Fixes a whole repository's dependency advisories: one bump per package, tests as the gate, Trivy rescan afterwards. Major-version jumps are opt-in |
 | `sentinel.verify_proposal` | ✅ Ready | Syntax check + rescan after developer manually applies a patch |
 | `sentinel.get_audit_history` | ✅ Ready | SQLite audit log for a repository |
 | `sentinel.report` | ✅ Ready | Generate JSON + static HTML report |
@@ -110,12 +118,14 @@ sentinel-mcp/
 │   ├── compare_adapters.py # base vs fine-tuned adapter comparison
 │   └── training_data/      # dataset construction + QLoRA training
 ├── vulnerable-apps/        # Intentionally vulnerable targets (Flask, FastAPI)
-└── docs/research/          # 13 research documents (in progress)
+└── docs/research/          # 14 research documents (14 = current status)
 ```
 
 **LLM:** Qwen2.5-Coder 3B Q4_K_M via Ollama (~2 GB VRAM). All inference runs locally.  
-**Scanners:** Bandit (Python SAST) + Trivy (dependency CVEs + secrets), with
-optional Semgrep for focused JavaScript/TypeScript SAST. Install Semgrep in an
+**Scanners:** Bandit (Python SAST) + Trivy (dependency CVEs + secrets) + Semgrep
+(13 taint-mode Python rules for Flask/FastAPI, plus JavaScript rules). Reports of
+the same bug from different scanners within three lines are merged, keeping the
+higher-confidence one, and `corroborated_by` / `merged_from` record the others. Install Semgrep in an
 isolated environment (for example, `pipx install semgrep`) and place it on PATH;
 its Python dependencies conflict with MCP 2.x if installed into Sentinel's venv.
 **Context:** structural analysis only — route attribution and middleware names, no taint tracking. A finding is attributed to the handler whose body encloses it; where it is reached only through an import, the least-guarded reachable route is reported, since that is the actual exposure.
@@ -126,16 +136,36 @@ Remediation is tiered by what can be proven, not by how confident a model
 sounds. Autonomy is derived from a patch's provenance and cannot be set by a
 caller — `requires_developer_action` is computed in `model_post_init`.
 
-**Tier A — applied automatically.** Dependency CVEs. The advisory names the
-version that resolves the finding, so the edit has one correct answer and no
-model is involved. On the Flask target this is **40 of 55 findings (73%)**.
-Trivy may name several fixed versions (`Fixed in: 2.0.6, 1.26.17`); the
-smallest valid upgrade is chosen, so urllib3 1.24.1 moves to 1.26.17 rather
-than across a major version.
+**Tier A — applied automatically.** Two kinds of change have exactly one
+correct answer, so no model is involved:
 
-**Tier B — proposed for review.** Everything a model writes. These are never
-applied by `apply_fix`, and `# nosec` suppressions are excluded too, since
-they hide a finding rather than fix it.
+- *Dependency CVEs.* The advisory names the version that resolves the finding.
+  Advisories are grouped per package and one target chosen across all of them
+  (the smallest same-major upgrade that clears every one), because fixing them
+  one at a time can move a pin backwards. Crossing a major version can change an
+  API, so it is **opt-in** (`allow_major_upgrades`); otherwise it is reported as
+  `blocked_by_major_upgrade` with the version that would fix it.
+- *Fixed rewrites* (`rule_fix.py`), made on the AST rather than the text:
+  `yaml.load`→`safe_load`, Flask `debug=True`→`False`, `verify=False` removed,
+  `Secure`/`HttpOnly` cookie flags, `random`→`secrets.SystemRandom`. Variables
+  are never overwritten and strings or comments that merely contain the call are
+  never touched. Each states the behaviour change it may cause.
+
+**What that covers, measured.** On the Flask fixture Trivy reports 40
+advisories. Applying within the current major produced 5 patches, 0 reverted,
+resolving **17 of 40**; the other 23 are fixed only on a later major (Flask 3,
+Jinja2 3, PyYAML 5.4, urllib3 2, Werkzeug 3). With major upgrades allowed it is
+6 patches and 0 advisories remaining, verified by a Trivy rescan. An earlier
+version of this document claimed 40 of 55 findings (73%) were auto-remediable;
+that counted advisories for which a fix *exists*, not ones that are safe to
+apply unattended, and it is superseded by the figures above. For code findings,
+7 across the Flask and FastAPI fixtures have a rewrite (3 and 4), and all 7 are
+confirmed gone by rescan. SQL injection, command injection, hashing and XSS
+need the code understood and remain proposals.
+
+**Tier B — proposed for review.** Everything a model writes, and major-version
+bumps. These are never applied unattended, and `# nosec` suppressions are
+excluded too, since they hide a finding rather than fix it.
 
 ### The apply sequence
 
@@ -205,9 +235,13 @@ Ground truth is annotated by two independent annotators, with Cohen's κ gating 
 
 Known limitations, stated rather than worked around:
 
-- The dataset contains only findings a scanner **reported**, so it measures precision, not recall. Two real path traversals in the Flask target went unflagged by Bandit.
-- There is no JavaScript SAST. JS targets therefore produce findings only from dependency manifests, which carry no route context. Semgrep would close this.
-- Precision@K saturates at the base rates reached so far; AUC-ROC is the usable metric, and at these sample sizes a single label change can invert which ranker leads.
+- Scanner recall is measured separately, on the OWASP Benchmark for Python v0.1 (1,230 labelled Flask cases, GPL-3.0, cloned outside this repository). A finding counts only if it concerns the weakness the case plants: Bandit's import notices had been counting as detections. Category-aware, Bandit alone has TPR 46.9% / FPR 10.7%, Semgrep 56.2% / 24.6%, and the two combined 79.2% / 31.6%. (An earlier 49.6% figure counted any finding as a detection and is superseded.) `benchmarks/owasp_benchmark.py` prints the per-category table.
+- The Python rules found two real path traversals in the Flask and FastAPI fixtures that Bandit cannot see; `tests/test_semgrep_python_rules.py` pins them.
+- Semgrep OSS taint is field-insensitive on containers, so benchmark cases that hide taint in a dict or configparser value cause both misses and false alarms. Propagator rules were tried and removed: they raised recall but lowered TPR-FPR (44.9 against 47.6), and the ablation is recorded in the rule file.
+- **Rankers do not transfer between the synthetic benchmark and real applications.** In-domain, RF reaches AUC 0.88 and LR 0.86 (cross-validated, 1,525 labelled findings). Trained on the benchmark and tested on the real applications they fall to 0.59-0.61, below the severity baseline (0.70; 0.84 on the Python targets alone). Trained on real applications and tested on the benchmark they fall below chance. In-domain scores therefore say little about deployment, and the shipped ranker should be read with that in mind.
+- Two scanners agreeing is the one signal that held: corroborated findings are 93.8% true positives against 29.6% (Bandit alone) and 19.5% (Semgrep alone). It is a ranker feature (`corroboration_count`) and is also a standalone baseline in `benchmarks/generalisation.py`. Only 9 of the 158 real-application rows are corroborated, so this is a small sample.
+- The fine-tuned adapters were never uploaded and the local copies are gone; the results above stand, but the adapters cannot be re-evaluated without retraining.
+- Labels on the two Python fixtures are AI-drafted and human-reviewed by one person (Flask κ = 0.836 between draft and review); the FastAPI set has a single annotator. Neither is independent two-human agreement.
 
 ## Security Constraints
 

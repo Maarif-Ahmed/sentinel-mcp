@@ -116,7 +116,7 @@ The 3B model was chosen specifically because it fits entirely on-GPU within the 
 
 **Local-first.** Every component runs on the developer's machine. No source code is transmitted externally.
 
-**Advisory only.** Patches are diffs for human review. `requires_developer_action` is enforced as always `True` in the data model.
+**Advisory only.** Patches are diffs for human review. `requires_developer_action` is enforced as always `True` in the data model. *(Superseded for deterministic patches: see [14](14-implementation-status.md).)*
 
 **Transparent ranking.** The rule-based ranker exposes every feature and weight. The ML ranker reports `feature_breakdown` on every assessment.
 

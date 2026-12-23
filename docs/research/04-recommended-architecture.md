@@ -131,7 +131,7 @@ class AuditEvent(BaseModel):
 | `sentinel.get_audit_history` | Read | Returns recent `AuditEvent` list for a repository. |
 | `sentinel.report` | Read | Generates JSON + static HTML report to a specified output path. |
 
-**All tools are read-only** from the MCP perspective — none modifies the target repository.
+**All tools are read-only** from the MCP perspective — none modifies the target repository. *(Superseded: `apply_fix` and `remediate_dependencies` write; see [14](14-implementation-status.md).)*
 
 ---
 

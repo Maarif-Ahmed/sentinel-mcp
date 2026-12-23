@@ -299,7 +299,7 @@ def propose_fix(finding_id: str, repo_path: str) -> dict:
 
     Returns:
         proposal: RemediationProposal with patch_diff in unified diff format.
-                  requires_developer_action is always True.
+                  requires_developer_action is False only for deterministic patches (advisory bumps, fixed rewrites); apply_fix refuses the rest.
     """
     resolved = _validate_repo_path(repo_path)
     entry = _findings_by_id.get(finding_id)
@@ -367,11 +367,12 @@ def apply_fix(
     """
     Apply a deterministic security fix to the repository.
 
-    This is the only tool that writes to your files. It applies ONLY patches
-    whose content comes from an advisory database — a dependency version bump
-    where the advisory names the fixed version. Model-generated patches are
-    refused, because no automated check can currently distinguish a correct
-    one from a plausible-looking wrong one.
+    It applies ONLY deterministic patches: a dependency bump where the advisory
+    names the fixed version (within the current major unless allow_major_upgrade
+    is set), or a fixed rewrite with one conventional safe spelling such as
+    yaml.safe_load. Model-generated patches are refused, because no automated
+    check can currently distinguish a correct one from a plausible-looking
+    wrong one.
 
     Before anything is written the patch is applied in a temporary tree and
     syntax-checked. After it is written, your project's test suite runs; if it
